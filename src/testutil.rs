@@ -2,6 +2,70 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::path::PathBuf;
+
+use crate::share::Transport;
+use crate::vm::VmState;
+
+/// A stopped, never-run VM record called `name`; tests override what they need.
+pub fn vm_state(name: &str) -> VmState {
+    VmState {
+        name: name.into(),
+        distro: name.into(),
+        version: "1".into(),
+        arch: "aarch64".into(),
+        created_at: 1,
+        disk_bytes: 1 << 30,
+        user: "me".into(),
+        uid: 501,
+        gid: 20,
+        guest_home: "/home/me".into(),
+        host_home: "/Users/me".into(),
+        home_shared: true,
+        home_transport: Transport::VirtioFs,
+        fsd_pid: None,
+        booted_before: true,
+        whpx_profile: None,
+        pid: None,
+        ssh_port: 2222,
+        started_at: None,
+        cpus: 4,
+        memory_bytes: 1 << 30,
+    }
+}
+
+/// An empty directory `vmmbox-<tag>-<pid>` under the system temp directory.
+pub fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("vmmbox-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Write the executable `#!/bin/sh` script `dir/name` and return its path.
+#[cfg(unix)]
+pub fn write_script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// Spawn `cmd`, retrying while a script just written fails with "Text file
+/// busy" because another test's fork still holds it open for writing.
+#[cfg(unix)]
+pub fn spawn_retrying(cmd: &mut std::process::Command) -> std::process::Child {
+    for _ in 0..100 {
+        match cmd.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            other => return other.unwrap(),
+        }
+    }
+    panic!("could not start {:?}", cmd.get_program());
+}
 
 /// A tiny HTTP server for tests: serves `routes` (path -> body), supports GET
 /// and HEAD, answers `/redir` with a redirect to `/file`, and returns 404 for

@@ -147,15 +147,19 @@ fn virtiofsd_command(
     cmd
 }
 
+/// The socket the VM's virtio-fs server listens on.
+#[cfg(unix)]
+pub fn socket_path(paths: &Paths, name: &str) -> Result<PathBuf> {
+    Ok(paths.runtime_dir()?.join(format!("{name}.vfs.sock")))
+}
+
 /// Start the server for `vm`, sharing `root`, and wait until QEMU can connect.
 /// Returns its pid and the socket QEMU must be pointed at.
 #[cfg(unix)]
 pub fn start(paths: &Paths, vm: &Vm, root: &Path, os: Os) -> Result<(u32, PathBuf)> {
     use std::time::{Duration, Instant};
 
-    let socket = paths
-        .runtime_dir()?
-        .join(format!("{}.vfs.sock", vm.state.name));
+    let socket = socket_path(paths, &vm.state.name)?;
     let _ = std::fs::remove_file(&socket);
 
     let mut cmd = server_command(root, &socket, os)?;
@@ -195,6 +199,11 @@ pub fn start(_paths: &Paths, _vm: &Vm, _root: &Path, _os: Os) -> Result<(u32, Pa
 /// connected, and a QEMU that was killed.
 pub fn stop(pid: u32) {
     crate::proc::kill_virtiofsd(pid);
+}
+
+/// Whether the server with this pid is still running.
+pub fn is_running(pid: u32) -> bool {
+    crate::proc::is_virtiofsd(pid)
 }
 
 #[cfg(all(test, unix))]

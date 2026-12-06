@@ -139,6 +139,13 @@ jobs:
           path: dist/${{ matrix.asset }}
           if-no-files-found: error
 
+  # vmmbox's own QEMU for every platform (qemu.yml): the e2e jobs install their
+  # target's archive with VMMBOX_QEMU_ARCHIVE, so they boot what vmmbox ships.
+  # Rebuilt only when packaging/qemu/ changes.
+  qemu:
+    name: QEMU bundles
+    uses: ./.github/workflows/qemu.yml
+
   # Runs each binary that will be released, booting a real VM where the runner
   # can host one. Probing GitHub's runners found a hypervisor on only two:
   # ubuntu-24.04 (KVM, once a udev rule opens /dev/kvm) and windows-latest
@@ -146,22 +153,28 @@ jobs:
   # kern.hv_support 0, and windows-11-arm has WHPX off (enabling it needs a
   # reboot). Those `nohw` legs pull the image and check that `run` fails with
   # a clear error, and warn if a runner can boot after all. See ci/e2e.sh.
+  #
+  # `qemu` is the QEMU a leg uses: `bundle` (built by the qemu job), `system` (the
+  # distribution's) or `none` (Windows on Arm: no bundle, and the
+  # runner has no QEMU).
   e2e:
     name: E2E ${{ matrix.target }} (${{ matrix.mode }}${{ matrix.packages == 'apt' && ', distro packages' || '' }})
-    needs: build
+    needs: [build, qemu]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {target: x86_64-unknown-linux-musl, runner: ubuntu-24.04, mode: boot, packages: brew}
-          # Ubuntu's own QEMU 8.2 and virtiofsd 1.10, which lacks --translate-uid.
-          - {target: x86_64-unknown-linux-musl, runner: ubuntu-24.04, mode: boot, packages: apt}
-          - {target: x86_64-pc-windows-msvc, runner: windows-latest, mode: boot}
-          - {target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, mode: nohw}
-          - {target: aarch64-apple-darwin, runner: macos-latest, mode: nohw}
-          - {target: aarch64-pc-windows-msvc, runner: windows-11-arm, mode: nohw}
+          - {target: x86_64-unknown-linux-musl, runner: ubuntu-24.04, mode: boot, packages: brew, qemu: bundle}
+          # THE ONLY LEG WITH A THIRD-PARTY QEMU: it tests the fallback (no pinned
+          # bundle, or VMMBOX_QEMU=system) with Ubuntu's QEMU 8.2 and virtiofsd 1.10,
+          # which lacks --translate-uid. Keep it off the bundle.
+          - {target: x86_64-unknown-linux-musl, runner: ubuntu-24.04, mode: boot, packages: apt, qemu: system}
+          - {target: x86_64-pc-windows-msvc, runner: windows-latest, mode: boot, qemu: bundle}
+          - {target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, mode: nohw, qemu: bundle}
+          - {target: aarch64-apple-darwin, runner: macos-latest, mode: nohw, qemu: bundle}
+          - {target: aarch64-pc-windows-msvc, runner: windows-11-arm, mode: nohw, qemu: none}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -172,6 +185,25 @@ jobs:
           name: dist-${{ matrix.target }}
           path: dist
 
+      # Built by the qemu job of this run.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: matrix.qemu == 'bundle'
+        with:
+          name: qemu-${{ matrix.target }}
+          path: qemu-bundle
+
+      # vmmbox uses exactly this archive: no pin check, a warning, no fallback.
+      - name: Point vmmbox at the QEMU archive
+        if: matrix.qemu == 'bundle'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archives=(qemu-bundle/vmmbox-qemu-*-${{ matrix.target }}.tar.xz)
+          [ "${#archives[@]}" -eq 1 ] && [ -f "${archives[0]}" ] || { echo "::error::expected one QEMU archive for ${{ matrix.target }}, found: ${archives[*]}"; exit 1; }
+          archive="$PWD/${archives[0]}"
+          if [ "$RUNNER_OS" = Windows ]; then archive="$(cygpath -m "$archive")"; fi
+          echo "VMMBOX_QEMU_ARCHIVE=$archive" >> "$GITHUB_ENV"
+
       # The runner gives /dev/kvm to root and the kvm group only.
       - name: Enable KVM
         if: runner.os == 'Linux' && matrix.mode == 'boot'
@@ -180,24 +212,19 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      # Homebrew's, as the formula installs them.
-      - name: Install QEMU and virtiofsd (Homebrew)
+      # virtiofsd only, as Homebrew installs it.
+      - name: Install virtiofsd (Homebrew)
         if: matrix.packages == 'brew'
         run: |
-          ci/retry.sh /home/linuxbrew/.linuxbrew/bin/brew install qemu virtiofsd
+          ci/retry.sh /home/linuxbrew/.linuxbrew/bin/brew install virtiofsd
           echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
 
+      # For the one leg that tests the distribution's.
       - name: Install QEMU and virtiofsd (apt)
         if: matrix.packages == 'apt'
         run: |
           ci/retry.sh sudo apt-get update -qq
           ci/retry.sh sudo apt-get install -y -qq qemu-system-x86 qemu-utils virtiofsd
-
-      # The upstream installer that Scoop's qemu package uses.
-      - name: Install QEMU
-        if: runner.os == 'Windows' && matrix.mode == 'boot'
-        shell: bash
-        run: ci/retry.sh choco install qemu --no-progress -y
 
       # Capped, so a hung guest fails with logs instead of at the job limit.
       - name: End-to-end test
@@ -206,6 +233,8 @@ jobs:
         env:
           # Old virtiofsd: run must warn that it runs without id translation.
           E2E_EXPECT_WARNING: ${{ matrix.packages == 'apt' && 'cannot translate guest user ids' || '' }}
+          # The distro-packages leg uses the distribution's QEMU.
+          VMMBOX_QEMU: ${{ matrix.qemu == 'system' && 'system' || '' }}
         run: ci/e2e.sh "${{ matrix.mode }}" dist/* "${{ matrix.target }}"
 
       # The script prints these itself unless the step was killed.
@@ -240,7 +269,7 @@ jobs:
           persist-credentials: false
 
       - name: shellcheck
-        run: shellcheck packaging/render.sh packaging/version.sh packaging/release-tag.sh
+        run: shellcheck -x -P SCRIPTDIR packaging/render.sh packaging/version.sh packaging/release-tag.sh packaging/qemu/*.sh ci/*.sh
 
       # MAJOR.MINOR from Cargo.toml (PATCH must stay 0), PATCH = commit count;
       # --apply must leave Cargo.toml and Cargo.lock agreeing.
@@ -337,7 +366,7 @@ jobs:
   release:
     name: Publish release
     # Everything must be green first.
-    needs: [tag, test, build, e2e, packaging]
+    needs: [tag, test, build, qemu, e2e, packaging]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:

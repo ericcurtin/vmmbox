@@ -4,58 +4,63 @@ use crate::bundle;
 use crate::distro::{self, ImageRef};
 use crate::fsd;
 use crate::gui::{self, Gui};
-use crate::host::{self, Arch, Platform};
+use crate::host::{self, Accel, Arch, Platform};
 use crate::http::Http;
 use crate::image::{Images, Pulled};
 use crate::paths::Paths;
-use crate::qemu::{self, Audio, Gpu, Launch, Qemu};
+use crate::qemu::{self, Audio, Gpu, Launch, Qemu, WhpxMode, WhpxProfile};
 use crate::qmp::Endpoint;
 use crate::resources;
 use crate::share::{self, Transport};
 use crate::ssh::Ssh;
+use crate::stop;
 use crate::util::{
     dir_size, format_ago, format_bytes, format_duration, now_secs, sh_quote, table, tail_lines,
 };
 use crate::vm::{self, Vm};
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use std::io::IsTerminal;
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 /// How long to wait for a guest to accept SSH after QEMU starts.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
-/// How long to give a guest to power off. Must outlast systemd's stop timeout
-/// for a stuck service (90s, plus slack), or one slow unit forces a power-off.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(120);
+/// Lines at the end of QEMU's log searched for a WHPX error.
+const WHPX_LOG_LINES: usize = 50;
+/// The longest the power-off request may take through QMP and through SSH.
+const QMP_REQUEST_LIMIT: Duration = Duration::from_secs(5);
+const SSH_REQUEST_LIMIT: Duration = Duration::from_secs(10);
 
 /// `vmmbox setup`: install the QEMU build vmmbox ships for this machine.
 pub fn setup() -> Result<()> {
     let platform = Platform::current()?;
     let paths = Paths::discover()?;
-    if bundle::target_for(platform).is_none() {
-        println!("{}", bundle::why_none(platform));
-        return Ok(());
-    }
-    match bundle::ensure(&paths, platform, &Http::new()?)? {
+    let plan = bundle::plan(platform)?;
+    match bundle::ensure(&paths, &plan, Http::new)? {
+        bundle::Outcome::NoBundle => println!("{}", plan.note()),
         bundle::Outcome::Installed => println!("Installed into {}", paths.bin().display()),
-        _ => println!("Already up to date ({})", paths.bin().display()),
+        bundle::Outcome::UpToDate => println!("Already up to date ({})", paths.bin().display()),
     }
     Ok(())
 }
 
-/// Install vmmbox's own QEMU if one is published for this machine and ours is
-/// missing or old. This is a convenience, never a requirement: if it fails
-/// the QEMU already on the system is used.
-fn ensure_bundle(paths: &Paths, platform: Platform) {
-    if bundle::target_for(platform).is_none() {
-        return;
-    }
-    if let Err(e) = Http::new().and_then(|http| bundle::ensure(paths, platform, &http)) {
+/// Find the QEMU to run, installing vmmbox's own first where one is pinned. A
+/// failed pinned install falls back to the system QEMU; a failed
+/// `VMMBOX_QEMU_ARCHIVE` install is an error.
+fn prepare_qemu(paths: &Paths, platform: Platform) -> Result<Qemu> {
+    let plan = bundle::plan(platform)?;
+    if let Err(e) = bundle::ensure(paths, &plan, Http::new) {
+        if plan.is_strict() {
+            return Err(e);
+        }
         eprintln!(
             "warning: could not install vmmbox's QEMU ({e:#}); using the QEMU on this system"
         );
     }
+    Qemu::locate(platform, paths, plan.search())
 }
 
 pub fn pull(image: &ImageRef) -> Result<()> {
@@ -144,9 +149,98 @@ fn remove_image(paths: &Paths, r: &ImageRef, arch: Arch) -> Result<u64> {
     }
 }
 
-pub fn ps(all: bool) -> Result<()> {
+/// One VM as `ps --json` and `ls --json` print it: keys are only ever added.
+/// Paths are absolute, and invalid UTF-8 in them becomes U+FFFD.
+#[derive(Debug, Serialize)]
+struct VmJson {
+    name: String,
+    image: String,
+    distro: String,
+    version: String,
+    arch: String,
+    status: &'static str,
+    pid: Option<u32>,
+    /// Unix seconds.
+    started_at: Option<u64>,
+    ssh_host: &'static str,
+    ssh_port: Option<u16>,
+    user: String,
+    uid: u32,
+    gid: u32,
+    guest_home: String,
+    host_home: String,
+    home_shared: bool,
+    key: String,
+    known_hosts: String,
+    /// Null when the VM has never started.
+    cpus: Option<u32>,
+    memory_bytes: Option<u64>,
+    /// Virtual size of the disk.
+    disk_bytes: u64,
+    /// Size of the disk file; null when it cannot be read, not 0.
+    disk_used_bytes: Option<u64>,
+}
+
+fn disk_used(vm: &Vm) -> Option<u64> {
+    std::fs::metadata(vm.disk()).ok().map(|m| m.len())
+}
+
+fn absolute_lossy(path: &std::path::Path) -> Result<String> {
+    let abs = std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))?;
+    Ok(abs.to_string_lossy().into_owned())
+}
+
+impl VmJson {
+    fn new(vm: &Vm) -> Result<Self> {
+        let s = &vm.state;
+        let pid = vm.running_pid();
+        let running = pid.is_some();
+        Ok(Self {
+            name: s.name.clone(),
+            image: vm.reference(),
+            distro: s.distro.clone(),
+            version: s.version.clone(),
+            arch: s.arch.clone(),
+            status: if running { "running" } else { "stopped" },
+            pid,
+            started_at: s.started_at.filter(|_| running),
+            ssh_host: "127.0.0.1",
+            ssh_port: running.then_some(s.ssh_port),
+            user: s.user.clone(),
+            uid: s.uid,
+            gid: s.gid,
+            guest_home: s.guest_home.clone(),
+            host_home: s.host_home.clone(),
+            home_shared: s.home_shared,
+            key: absolute_lossy(&vm.key())?,
+            known_hosts: absolute_lossy(&vm.known_hosts())?,
+            cpus: (s.cpus > 0).then_some(s.cpus),
+            memory_bytes: (s.memory_bytes > 0).then_some(s.memory_bytes),
+            disk_bytes: s.disk_bytes,
+            disk_used_bytes: disk_used(vm),
+        })
+    }
+}
+
+/// The JSON array `ps --json` prints: the running VMs, or all of them.
+fn ps_json(vms: &[Vm], all: bool) -> Result<String> {
+    let mut list = Vec::new();
+    for vm in vms {
+        let item = VmJson::new(vm)?;
+        if all || item.status == "running" {
+            list.push(item);
+        }
+    }
+    Ok(serde_json::to_string(&list)?)
+}
+
+pub fn ps(all: bool, json: bool) -> Result<()> {
     let paths = Paths::discover()?;
     let vms = vm::list(&paths)?;
+    if json {
+        println!("{}", ps_json(&vms, all)?);
+        return Ok(());
+    }
     let mut rows = vec![
         ["NAME", "IMAGE", "STATUS", "CPUS", "MEMORY", "DISK", "SSH"]
             .map(String::from)
@@ -165,7 +259,7 @@ pub fn ps(all: bool) -> Result<()> {
             (true, None) => "Up".into(),
             (false, _) => "Stopped".into(),
         };
-        let used = std::fs::metadata(vm.disk()).map(|m| m.len()).unwrap_or(0);
+        let used = disk_used(vm).unwrap_or(0);
         let started = s.started_at.is_some();
         rows.push(vec![
             s.name.clone(),
@@ -239,11 +333,19 @@ fn ensure_running(paths: &Paths, platform: Platform, r: &ImageRef) -> Result<(Vm
     let name = r.distro.name;
 
     let existing = match vm::load(paths, name)? {
-        Some(vm) => {
+        Some(mut vm) => {
             check_version(&vm, r)?;
+            // A stop under way must finish first.
+            if stop::wait_for_stop(&vm.dir, name, &stop::Timing::STANDARD)?
+                && let Some(fresh) = vm::load(paths, name)?
+            {
+                vm = fresh;
+            }
             if vm.running_pid().is_some() {
                 return Ok((vm, None));
             }
+            // What a crashed or forced stop left behind.
+            stop::clear_leftovers(paths, &mut vm)?;
             Some(vm)
         }
         None => None,
@@ -251,8 +353,7 @@ fn ensure_running(paths: &Paths, platform: Platform, r: &ImageRef) -> Result<(Vm
 
     // Check every prerequisite up front, before downloading gigabytes.
     platform.check_accel()?;
-    ensure_bundle(paths, platform);
-    let qemu = Qemu::locate(platform, paths)?;
+    let qemu = prepare_qemu(paths, platform)?;
     qemu.require_accel(platform.accel())?;
     Ssh::require_client()?;
 
@@ -323,6 +424,23 @@ fn mentions_audio(log: &str) -> bool {
         .any(|w| log.contains(w))
 }
 
+/// Replace the virtio-fs server of a QEMU that has gone; it ends with its QEMU.
+fn restart_fsd(
+    paths: &Paths,
+    vm: &mut Vm,
+    host_home: &std::path::Path,
+    platform: Platform,
+    guard: &mut FsdGuard,
+) -> Result<()> {
+    if let Some(pid) = vm.state.fsd_pid.take() {
+        fsd::stop(pid);
+    }
+    let (pid, socket) = fsd::start(paths, vm, host_home, platform.os)?;
+    guard.started = Some((pid, socket));
+    vm.state.fsd_pid = Some(pid);
+    Ok(())
+}
+
 fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<Booted> {
     let name = vm.state.name.clone();
     let compute = resources::compute();
@@ -364,7 +482,16 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
     let mut audio = qemu.audio(platform.os);
     let mut gpu = qemu.gpu(platform.os);
 
-    let args_for = |gpu: Option<&Gpu>, audio: Option<&Audio>| {
+    // Only x86_64 guests under WHPX have a choice of profile.
+    let whpx_x86 = platform.arch == Arch::X86_64 && platform.accel() == Accel::Whpx;
+    let mode = if whpx_x86 {
+        WhpxMode::from_env()?
+    } else {
+        WhpxMode::Auto
+    };
+    let mut profile = mode.first_choice(vm.state.whpx_profile);
+
+    let args_for = |gpu: Option<&Gpu>, audio: Option<&Audio>, profile: WhpxProfile| {
         qemu::build_args(&Launch {
             name: &name,
             platform,
@@ -379,9 +506,20 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
             qmp: &endpoint,
             audio,
             gpu,
+            whpx_profile: profile,
         })
     };
-    let args = args_for(gpu.as_ref().ok(), audio.as_ref())?;
+    let args = args_for(gpu.as_ref().ok(), audio.as_ref(), profile)?;
+    // QEMU connects to the virtio-fs server first, and the server exits with it.
+    let relaunch = |vm: &mut Vm, fsd: &mut FsdGuard, args: Vec<String>| -> Result<Child> {
+        endpoint.cleanup();
+        if share.is_some() {
+            restart_fsd(paths, vm, &host_home, platform, fsd)?;
+        }
+        let child = qemu::spawn(qemu, &args, &vm.dir, &vm.qemu_log())?;
+        vm.state.pid = Some(child.id());
+        Ok(child)
+    };
 
     let first_boot = !vm.state.booted_before;
     let started = Instant::now();
@@ -391,7 +529,7 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
         format_bytes(compute.memory_bytes),
         platform.accel().name().to_uppercase()
     );
-    let mut child = qemu::spawn(qemu, &args, &vm.qemu_log())?;
+    let mut child = qemu::spawn(qemu, &args, &vm.dir, &vm.qemu_log())?;
 
     vm.state.pid = Some(child.id());
     vm.state.ssh_port = ssh_port;
@@ -405,6 +543,27 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
     let mut polls = 0u32;
     loop {
         if let Some(status) = child.try_wait()? {
+            // WHPX refused the CPU model: start again with the other profile,
+            // before blaming sound or the GPU.
+            if whpx_x86
+                && mode == WhpxMode::Auto
+                && qemu::retry_with_compat(
+                    profile,
+                    true,
+                    &tail_lines(&vm.qemu_log(), WHPX_LOG_LINES),
+                )
+            {
+                eprintln!(
+                    "QEMU failed with a WHPX CPUID/VP exit error on this CPU, retrying with the \
+                     Haswell CPU model and the default interrupt controller"
+                );
+                profile = WhpxProfile::Compat;
+                let args = args_for(gpu.as_ref().ok(), audio.as_ref(), profile)?;
+                child = relaunch(vm, &mut fsd, args)?;
+                vm.state.started_at = Some(now_secs());
+                vm.save()?;
+                continue;
+            }
             // Sound or a GPU the host cannot drive must not stop the VM booting:
             // say why and start again without it. (QEMU checks that an audio
             // backend is built in, not that there is a device to play on.)
@@ -431,23 +590,8 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
                         format!(": {why}")
                     }
                 );
-                endpoint.cleanup();
-                // QEMU connects to the virtio-fs server before it sets up sound
-                // or the GPU, and the server exits when QEMU does: start another.
-                if share.is_some() {
-                    if let Some(pid) = vm.state.fsd_pid.take() {
-                        fsd::stop(pid);
-                    }
-                    let (pid, socket) = fsd::start(paths, vm, &host_home, platform.os)?;
-                    fsd.started = Some((pid, socket));
-                    vm.state.fsd_pid = Some(pid);
-                }
-                child = qemu::spawn(
-                    qemu,
-                    &args_for(gpu.as_ref().ok(), audio.as_ref())?,
-                    &vm.qemu_log(),
-                )?;
-                vm.state.pid = Some(child.id());
+                let args = args_for(gpu.as_ref().ok(), audio.as_ref(), profile)?;
+                child = relaunch(vm, &mut fsd, args)?;
                 vm.save()?;
                 continue;
             }
@@ -490,6 +634,12 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
             );
         }
         std::thread::sleep(Duration::from_secs(1));
+    }
+
+    // An explicit profile says nothing about this VM.
+    if whpx_x86 && mode == WhpxMode::Auto && vm.state.whpx_profile != Some(profile) {
+        vm.state.whpx_profile = Some(profile);
+        vm.save()?;
     }
 
     // SSH is up as soon as the user exists; first-boot configuration (growing
@@ -617,74 +767,42 @@ impl Drop for FsdGuard {
     }
 }
 
-fn wait_exit(pid: u32, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if !crate::proc::is_qemu(pid) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    !crate::proc::is_qemu(pid)
-}
-
-/// Ask the guest to shut down: the ACPI power button through QEMU's control
-/// channel, or on Windows (which has none) a power-off request over SSH.
-fn request_shutdown(vm: &Vm, endpoint: &Endpoint) -> Result<()> {
+/// Ask the guest to shut down within `limit`: the ACPI power button through
+/// QMP, or SSH where there is no QMP (Windows) or it fails.
+fn request_shutdown(vm: &Vm, endpoint: &Endpoint, limit: Duration) -> Result<()> {
+    let started = Instant::now();
     if endpoint.available() {
-        endpoint.execute("system_powerdown", Duration::from_secs(10))
-    } else {
-        Ssh::for_vm(vm)?.power_off(Duration::from_secs(20))
-    }
-}
-
-/// Shut a VM down, gracefully if the guest cooperates. Returns whether it was
-/// running.
-fn stop_vm(paths: &Paths, vm: &mut Vm) -> Result<bool> {
-    let name = vm.state.name.clone();
-    let Some(pid) = vm.running_pid() else {
-        if vm.state.pid.is_some() {
-            vm.mark_stopped()?;
-        }
-        return Ok(false);
-    };
-
-    let endpoint = Endpoint::for_vm(paths, &name)?;
-    eprintln!("Stopping {name}...");
-    // Ask politely first so the guest unmounts and syncs.
-    let graceful = match request_shutdown(vm, &endpoint) {
-        Ok(()) => wait_exit(pid, SHUTDOWN_TIMEOUT),
-        Err(e) => {
-            eprintln!("warning: could not ask the guest to shut down: {e:#}");
-            false
-        }
-    };
-    if !graceful {
-        eprintln!("The guest did not shut down in time; powering it off");
-        let _ = endpoint.execute("quit", Duration::from_secs(5));
-        if !wait_exit(pid, Duration::from_secs(5)) {
-            crate::proc::kill_qemu(pid);
-            if !wait_exit(pid, Duration::from_secs(5)) {
-                bail!("could not stop QEMU (pid {pid})");
+        match endpoint.execute("system_powerdown", limit.min(QMP_REQUEST_LIMIT)) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                eprintln!("warning: the power button request failed ({e:#}); asking over SSH")
             }
         }
     }
+    let left = limit.saturating_sub(started.elapsed());
+    Ssh::for_vm(vm)?.power_off(left.min(SSH_REQUEST_LIMIT))
+}
 
-    endpoint.cleanup();
-    // The virtio-fs server ends when QEMU does; make sure of it.
-    if let Some(pid) = vm.state.fsd_pid.take() {
-        fsd::stop(pid);
-    }
-    vm.mark_stopped()?;
-    Ok(true)
+/// Power a VM off within `stop::STOP_BUDGET` (see stop.rs).
+fn stop_vm(paths: &Paths, vm: &mut Vm) -> Result<stop::Stopped> {
+    let endpoint = Endpoint::for_vm(paths, &vm.state.name)?;
+    stop::stop_vm(
+        paths,
+        vm,
+        &endpoint,
+        &|vm, limit| request_shutdown(vm, &endpoint, limit),
+        &stop::Timing::STANDARD,
+    )
 }
 
 pub fn stop(r: &ImageRef) -> Result<()> {
     let paths = Paths::discover()?;
     let mut vm = existing_vm(&paths, r)?;
     let name = vm.state.name.clone();
-    if stop_vm(&paths, &mut vm)? {
-        println!("{name} stopped");
+    let out = stop_vm(&paths, &mut vm)?;
+    if out.stopped {
+        let forced = if out.forced { " (forced)" } else { "" };
+        println!("{name} stopped in {} s{forced}", out.elapsed.as_secs());
     } else {
         println!("{name} is not running");
     }
@@ -947,8 +1065,7 @@ mod tests {
     use crate::vm::VmState;
 
     fn scratch(tag: &str) -> (Paths, PathBuf) {
-        let root = std::env::temp_dir().join(format!("vmmbox-rm-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = crate::testutil::temp_dir(&format!("rm-{tag}"));
         std::fs::create_dir_all(root.join("vms")).unwrap();
         (Paths::with_root(root.clone()), root)
     }
@@ -958,26 +1075,9 @@ mod tests {
         let dir = paths.vm_dir(name);
         std::fs::create_dir_all(&dir).unwrap();
         let state = VmState {
-            name: name.into(),
-            distro: name.into(),
             version: version.into(),
-            arch: "aarch64".into(),
-            created_at: 1,
-            disk_bytes: 1 << 30,
-            user: "me".into(),
-            uid: 501,
-            gid: 20,
-            guest_home: "/home/me".into(),
-            host_home: "/Users/me".into(),
-            home_shared: true,
-            home_transport: Transport::VirtioFs,
-            fsd_pid: None,
-            booted_before: true,
             pid,
-            ssh_port: 2222,
-            started_at: None,
-            cpus: 4,
-            memory_bytes: 1 << 30,
+            ..crate::testutil::vm_state(name)
         };
         std::fs::write(dir.join("vm.json"), serde_json::to_vec(&state).unwrap()).unwrap();
         std::fs::write(dir.join("disk.qcow2"), vec![0u8; disk]).unwrap();
@@ -1074,6 +1174,69 @@ mod tests {
             "an old VM must not claim a first boot"
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_whpx_profile_is_remembered_in_the_vm_record() {
+        let (paths, root) = scratch("whpx-profile-roundtrip");
+        fake_vm(&paths, "ubuntu", "26.04", 10, None);
+        let mut vm = vm::load(&paths, "ubuntu").unwrap().unwrap();
+        assert_eq!(vm.state.whpx_profile, None);
+        for profile in [WhpxProfile::Compat, WhpxProfile::Legacy] {
+            vm.state.whpx_profile = Some(profile);
+            vm.save().unwrap();
+            let again = vm::load(&paths, "ubuntu").unwrap().unwrap();
+            assert_eq!(again.state.whpx_profile, Some(profile));
+        }
+        let json = std::fs::read_to_string(vm.dir.join("vm.json")).unwrap();
+        assert!(json.contains("\"whpx_profile\": \"legacy\""), "{json}");
+        assert!(!json.contains("whpx_irqchip"), "{json}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Edit the `vm.json` that `fake_vm` wrote in `dir`.
+    fn edit_record(
+        dir: &std::path::Path,
+        edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) {
+        let path = dir.join("vm.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        edit(json.as_object_mut().unwrap());
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    }
+
+    /// Edit the record `fake_vm` wrote and load it again.
+    fn load_edited(
+        name: &str,
+        edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> Option<WhpxProfile> {
+        let (paths, root) = scratch(name);
+        let dir = fake_vm(&paths, "ubuntu", "26.04", 10, None);
+        edit_record(&dir, edit);
+        let vm = vm::load(&paths, "ubuntu").unwrap().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        vm.state.whpx_profile
+    }
+
+    #[test]
+    fn records_with_no_whpx_field_load_with_no_profile() {
+        let profile = load_edited("whpx-profile-none", |m| {
+            m.remove("whpx_profile");
+            assert!(!m.contains_key("whpx_irqchip"));
+        });
+        assert_eq!(profile, None);
+    }
+
+    #[test]
+    fn records_with_the_earlier_whpx_irqchip_key_still_load() {
+        for old in ["default", "off"] {
+            let profile = load_edited("whpx-profile-old-key", |m| {
+                m.remove("whpx_profile");
+                m.insert("whpx_irqchip".into(), old.into());
+            });
+            assert_eq!(profile, None, "{old}");
+        }
     }
 
     #[test]
@@ -1340,6 +1503,225 @@ mod tests {
             "target of the symlink survived"
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    const JSON_KEYS: [&str; 22] = [
+        "name",
+        "image",
+        "distro",
+        "version",
+        "arch",
+        "status",
+        "pid",
+        "started_at",
+        "ssh_host",
+        "ssh_port",
+        "user",
+        "uid",
+        "gid",
+        "guest_home",
+        "host_home",
+        "home_shared",
+        "key",
+        "known_hosts",
+        "cpus",
+        "memory_bytes",
+        "disk_bytes",
+        "disk_used_bytes",
+    ];
+
+    fn parse_list(json: &str) -> Vec<serde_json::Value> {
+        // `from_str` rejects anything after the array, so this also proves
+        // there is no trailing text.
+        match serde_json::from_str(json).unwrap() {
+            serde_json::Value::Array(list) => list,
+            other => panic!("not an array: {other}"),
+        }
+    }
+
+    #[test]
+    fn json_of_a_stopped_vm() {
+        let (paths, root) = scratch("json-stopped");
+        fake_vm(&paths, "agenticlinux", "base", 4096, None);
+        let vms = vm::list(&paths).unwrap();
+        let out = ps_json(&vms, true).unwrap();
+        let list = parse_list(&out);
+        assert_eq!(list.len(), 1);
+        let dir = root.join("vms").join("agenticlinux");
+        let want = serde_json::json!({
+            "name": "agenticlinux",
+            "image": "agenticlinux:base",
+            "distro": "agenticlinux",
+            "version": "base",
+            "arch": "aarch64",
+            "status": "stopped",
+            "pid": null,
+            "started_at": null,
+            "ssh_host": "127.0.0.1",
+            "ssh_port": null,
+            "user": "me",
+            "uid": 501,
+            "gid": 20,
+            "guest_home": "/home/me",
+            "host_home": "/Users/me",
+            "home_shared": true,
+            "key": dir.join("id_ed25519").to_str().unwrap(),
+            "known_hosts": dir.join("known_hosts").to_str().unwrap(),
+            "cpus": 4,
+            "memory_bytes": 1u64 << 30,
+            "disk_bytes": 1u64 << 30,
+            "disk_used_bytes": 4096,
+        });
+        assert_eq!(list[0], want);
+        let mut keys: Vec<&str> = list[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut documented = JSON_KEYS.to_vec();
+        keys.sort_unstable();
+        documented.sort_unstable();
+        assert_eq!(keys, documented, "exactly the documented keys");
+        assert!(out.contains(r#""pid":null"#), "{out}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn json_keys_come_out_in_the_documented_order() {
+        let (paths, root) = scratch("json-order");
+        fake_vm(&paths, "ubuntu", "26.04", 10, None);
+        let vms = vm::list(&paths).unwrap();
+        let out = ps_json(&vms, true).unwrap();
+        let mut at = 0;
+        for key in JSON_KEYS {
+            let found = out[at..]
+                .find(&format!("\"{key}\":"))
+                .unwrap_or_else(|| panic!("{key} missing or out of order in {out}"));
+            at += found + key.len();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_of_a_running_vm() {
+        let (paths, root) = scratch("json-running");
+        let mut child = fake_qemu(&root);
+        fake_vm(&paths, "ubuntu", "26.04", 10, Some(child.id()));
+        let mut vm = vm::load(&paths, "ubuntu").unwrap().unwrap();
+        vm.state.started_at = Some(1_700_000_000);
+        vm.save().unwrap();
+        let vms = vm::list(&paths).unwrap();
+
+        // Running VMs show with and without `--all`.
+        for all in [false, true] {
+            let list = parse_list(&ps_json(&vms, all).unwrap());
+            assert_eq!(list.len(), 1);
+            let v = &list[0];
+            assert_eq!(v["status"], "running");
+            assert_eq!(v["pid"], child.id());
+            assert_eq!(v["started_at"], 1_700_000_000u64);
+            assert_eq!(v["ssh_host"], "127.0.0.1");
+            assert_eq!(v["ssh_port"], 2222);
+            assert_eq!(v["image"], "ubuntu:26.04");
+            assert_eq!(v["disk_used_bytes"], 10);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn json_lists_stopped_vms_only_with_all_and_nulls_what_never_ran() {
+        let (paths, root) = scratch("json-all");
+        fake_vm(&paths, "ubuntu", "26.04", 10, None);
+        let dir = fake_vm(&paths, "debian", "13", 10, None);
+        edit_record(&dir, |m| {
+            m.insert("cpus".into(), 0.into());
+            m.insert("memory_bytes".into(), 0.into());
+        });
+        let vms = vm::list(&paths).unwrap();
+
+        assert_eq!(ps_json(&vms, false).unwrap(), "[]");
+        let list = parse_list(&ps_json(&vms, true).unwrap());
+        let names: Vec<_> = list.iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["debian", "ubuntu"]);
+        assert!(list[0]["cpus"].is_null() && list[0]["memory_bytes"].is_null());
+        assert_eq!(list[1]["cpus"], 4);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn json_disk_used_is_null_when_the_disk_cannot_be_read() {
+        let (paths, root) = scratch("json-no-disk");
+        let dir = fake_vm(&paths, "ubuntu", "26.04", 10, None);
+        std::fs::remove_file(dir.join("disk.qcow2")).unwrap();
+        let vms = vm::list(&paths).unwrap();
+        let out = ps_json(&vms, true).unwrap();
+        let list = parse_list(&out);
+        assert!(list[0]["disk_used_bytes"].is_null(), "{out}");
+        assert!(out.contains(r#""disk_used_bytes":null"#), "{out}");
+        assert_eq!(list[0]["disk_bytes"], 1u64 << 30);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn json_of_no_vms_is_an_empty_array_and_nothing_else() {
+        let (paths, root) = scratch("json-empty");
+        let vms = vm::list(&paths).unwrap();
+        for all in [false, true] {
+            let out = ps_json(&vms, all).unwrap();
+            assert_eq!(out, "[]");
+            assert!(parse_list(&out).is_empty());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn json_output_is_one_line_without_human_text() {
+        let (paths, root) = scratch("json-clean");
+        fake_vm(&paths, "ubuntu", "26.04", 10, None);
+        let vms = vm::list(&paths).unwrap();
+        for all in [false, true] {
+            let out = ps_json(&vms, all).unwrap();
+            assert!(out.starts_with('[') && out.ends_with(']'), "{out}");
+            assert!(!out.contains('\n'), "{out}");
+            for hint in ["No VMs", "No running", "Create one", "vmmbox ls"] {
+                assert!(!out.contains(hint), "{out}");
+            }
+            parse_list(&out);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn json_paths_are_absolute_and_survive_spaces_and_bad_utf8() {
+        let rel = VmJson::new(&Vm {
+            dir: PathBuf::from("rel dir/vms/ubuntu"),
+            state: VmState {
+                cpus: 0,
+                ..crate::testutil::vm_state("ubuntu")
+            },
+        })
+        .unwrap();
+        assert!(std::path::Path::new(&rel.key).is_absolute(), "{}", rel.key);
+        assert!(
+            std::path::Path::new(&rel.key).ends_with("rel dir/vms/ubuntu/id_ed25519"),
+            "{}",
+            rel.key
+        );
+        assert!(rel.known_hosts.ends_with("known_hosts"));
+        assert_eq!(rel.status, "stopped");
+        assert_eq!(rel.cpus, None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff dir"));
+            let out = absolute_lossy(bad).unwrap();
+            assert_eq!(out, "/tmp/\u{fffd} dir");
+        }
     }
 
     #[test]

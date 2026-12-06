@@ -9,6 +9,7 @@ use crate::qmp::Endpoint;
 use crate::share::HOME_TAG;
 use crate::tools::{exe_name, find_binary};
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -72,15 +73,49 @@ fn system_names(os: Os, arch: Arch) -> Vec<String> {
 }
 
 /// The first of `names` found, trying every directory for one name before the
-/// next, so `qemu-system-*` anywhere beats `qemu-kvm`.
+/// next. Absolute, because QEMU is started in the VM's directory.
 fn find_first(names: &[String], own: &[PathBuf], extra: &[PathBuf]) -> Option<PathBuf> {
-    names.iter().find_map(|n| find_binary(n, own, extra))
+    let found = names.iter().find_map(|n| find_binary(n, own, extra))?;
+    Some(std::path::absolute(&found).unwrap_or(found))
 }
 
 pub struct Qemu {
     pub system: PathBuf,
     pub img: PathBuf,
+    /// Put on `PATH` for QEMU and qemu-img only: the bundle's `bin/` on Windows, for its DLLs.
+    path_dir: Option<PathBuf>,
     devices: std::cell::OnceCell<String>,
+}
+
+/// Where [`Qemu::locate`] looks for QEMU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Search {
+    /// vmmbox's own `bin/`, then the system.
+    OwnThenSystem,
+    /// Only vmmbox's own `bin/` (`VMMBOX_QEMU_ARCHIVE`).
+    OwnOnly,
+    /// Only the system (`VMMBOX_QEMU=system`).
+    SystemOnly,
+}
+
+/// The directory to put on `PATH` for a QEMU at `system`: vmmbox's own `bin/`
+/// on Windows, for the DLLs beside the programs. Other bundles use relative run paths.
+fn path_dir_for(os: Os, system: &Path, own_bin: &Path) -> Option<PathBuf> {
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    (os == Os::Windows && system.parent().is_some_and(|d| same(d, own_bin)))
+        .then(|| own_bin.to_path_buf())
+}
+
+/// `PATH` with `dir` in front of `current`.
+fn path_with(dir: &Path, current: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    let mut dirs = vec![dir.to_path_buf()];
+    if let Some(current) = current {
+        dirs.extend(std::env::split_paths(&current));
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| dir.as_os_str().to_os_string())
 }
 
 /// How guest audio reaches the host.
@@ -231,40 +266,77 @@ pub struct Firmware {
 }
 
 impl Qemu {
-    /// Find QEMU: vmmbox's own tools prefix first (where a GPU-enabled build
-    /// lives), then PATH, then the usual package-manager locations.
-    pub fn locate(platform: Platform, paths: &Paths) -> Result<Self> {
-        let own = [paths.bin()];
-        let extra = well_known_dirs(platform.os);
+    fn new(system: PathBuf, img: PathBuf, path_dir: Option<PathBuf>) -> Self {
+        Self {
+            system,
+            img,
+            path_dir,
+            devices: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// A command that runs `program` (QEMU or qemu-img) with `path_dir` on `PATH`.
+    fn command(&self, program: &Path) -> Command {
+        let mut cmd = Command::new(program);
+        if let Some(dir) = &self.path_dir {
+            cmd.env("PATH", path_with(dir, std::env::var_os("PATH")));
+        }
+        cmd
+    }
+
+    /// Find QEMU where `search` says; the system means `PATH`, then the usual
+    /// package-manager locations.
+    pub fn locate(platform: Platform, paths: &Paths, search: Search) -> Result<Self> {
+        let own_bin = paths.bin();
         let names = system_names(platform.os, platform.arch);
-        let system = find_first(&names, &own, &extra).with_context(|| {
-            format!(
-                "{} not found on PATH. Install QEMU: {}",
-                names[0],
-                install_hint(platform.os, platform.arch)
-            )
-        })?;
-        // Prefer the qemu-img shipped next to the system emulator.
+        let own: &[PathBuf] = if search == Search::SystemOnly {
+            &[]
+        } else {
+            std::slice::from_ref(&own_bin)
+        };
+        let extra = well_known_dirs(platform.os);
+        let system = match search {
+            Search::OwnOnly => names
+                .iter()
+                .map(|n| own_bin.join(exe_name(n)))
+                .find(|p| p.is_file())
+                .with_context(|| {
+                    format!(
+                        "{} is not in {}; run `vmmbox setup` to install it",
+                        names[0],
+                        own_bin.display()
+                    )
+                })?,
+            Search::OwnThenSystem | Search::SystemOnly => find_first(&names, own, &extra)
+                .with_context(|| {
+                    format!(
+                        "{} not found on PATH. Install QEMU: {}",
+                        names[0],
+                        install_hint(platform.os, platform.arch)
+                    )
+                })?,
+        };
+        // Prefer the qemu-img shipped next to the emulator.
         let img = system
             .parent()
             .map(|d| d.join(exe_name("qemu-img")))
-            .filter(|p| p.is_file())
-            .or_else(|| find_binary("qemu-img", &own, &extra))
-            .with_context(|| {
+            .filter(|p| p.is_file());
+        let img = match (img, search) {
+            (Some(img), _) => img,
+            (None, Search::OwnOnly) => bail!("qemu-img is not in {}", own_bin.display()),
+            (None, _) => find_binary("qemu-img", own, &extra).with_context(|| {
                 format!(
                     "qemu-img not found. Install QEMU: {}",
                     install_hint(platform.os, platform.arch)
                 )
-            })?;
-        Ok(Self {
-            system,
-            img,
-            devices: std::cell::OnceCell::new(),
-        })
+            })?,
+        };
+        let path_dir = path_dir_for(platform.os, &system, &own_bin);
+        Ok(Self::new(system, img, path_dir))
     }
 
     fn run_help(&self, args: &[&str]) -> String {
-        Command::new(&self.system)
+        self.command(&self.system)
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -281,6 +353,13 @@ impl Qemu {
         let out = self.run_help(&["-accel", "help"]);
         if out.lines().any(|l| l.trim() == accel.name()) {
             Ok(())
+        } else if out.trim().is_empty() {
+            // Some third-party Windows builds print nothing: broken, not unaccelerated.
+            bail!(
+                "{} printed nothing for `-accel help`: this QEMU build is broken; install a \
+                 working one",
+                self.system.display()
+            )
         } else {
             bail!(
                 "this QEMU build ({}) does not support the {} accelerator",
@@ -297,10 +376,7 @@ impl Qemu {
             .any(|l| l.starts_with(&format!("name \"{name}\"")))
     }
 
-    /// Whether this build can attach a virtio-fs device, which needs vhost-user
-    /// and a RAM backend that can be shared with the server. Distribution QEMUs
-    /// on Linux have both; Homebrew's has neither on macOS, and the build vmmbox
-    /// ships has both.
+    /// Whether this build can attach a virtio-fs device (vhost-user and a shareable RAM backend).
     pub fn supports_virtiofs(&self, os: Os) -> bool {
         let backend = ram_backend(os);
         self.has_device("vhost-user-fs-pci")
@@ -426,7 +502,8 @@ impl Qemu {
     /// Grow a qcow2 image's virtual size. The file itself stays small: qcow2
     /// only allocates clusters as the guest writes them.
     pub fn resize(&self, disk: &Path, bytes: u64) -> Result<()> {
-        let out = Command::new(&self.img)
+        let out = self
+            .command(&self.img)
             .args(["resize", "-f", "qcow2"])
             .arg(disk)
             .arg(bytes.to_string())
@@ -463,6 +540,82 @@ fn ram_backend(os: Os) -> &'static str {
     }
 }
 
+/// Overrides which WHPX profile is used.
+pub const WHPX_PROFILE_ENV: &str = "VMMBOX_WHPX_PROFILE";
+
+/// What WHPX prints when the CPU model it was given cannot be virtualised.
+const WHPX_VP_EXIT_ERROR: &str = "WHPX: Unexpected VP exit code";
+
+/// The machine, accelerator and CPU model of an x86_64 guest under WHPX; which
+/// one boots depends on the host, so the one that reached SSH is recorded per VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WhpxProfile {
+    /// `-cpu max` with QEMU's interrupt controller; tried first.
+    Legacy,
+    /// Haswell with WHPX's interrupt controller.
+    Compat,
+}
+
+impl WhpxProfile {
+    /// The `(machine, accelerator, cpu)` of the profile.
+    fn parts(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            WhpxProfile::Legacy => ("q35", "whpx,kernel-irqchip=off", "max"),
+            WhpxProfile::Compat => ("q35", "whpx", "Haswell"),
+        }
+    }
+}
+
+/// `VMMBOX_WHPX_PROFILE`: pin the profile, or let vmmbox choose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhpxMode {
+    /// The remembered profile or `Legacy`, then `Compat` after a WHPX VP exit error.
+    Auto,
+    Legacy,
+    Compat,
+}
+
+impl WhpxMode {
+    pub fn parse(value: Option<&str>) -> Result<Self> {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("" | "auto") => Ok(WhpxMode::Auto),
+            Some("legacy") => Ok(WhpxMode::Legacy),
+            Some("compat") => Ok(WhpxMode::Compat),
+            Some(other) => {
+                bail!("{WHPX_PROFILE_ENV} is '{other}'; it must be one of: auto, legacy, compat")
+            }
+        }
+    }
+
+    pub fn from_env() -> Result<Self> {
+        match std::env::var(WHPX_PROFILE_ENV) {
+            Ok(v) => Self::parse(Some(&v)),
+            Err(std::env::VarError::NotPresent) => Self::parse(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                bail!(
+                    "{WHPX_PROFILE_ENV} is not valid UTF-8; it must be one of: auto, legacy, compat"
+                )
+            }
+        }
+    }
+
+    /// The profile for the first launch; an explicit mode beats the remembered one.
+    pub fn first_choice(self, remembered: Option<WhpxProfile>) -> WhpxProfile {
+        match self {
+            WhpxMode::Legacy => WhpxProfile::Legacy,
+            WhpxMode::Compat => WhpxProfile::Compat,
+            WhpxMode::Auto => remembered.unwrap_or(WhpxProfile::Legacy),
+        }
+    }
+}
+
+/// Whether to start QEMU again with `Compat`: it exited under `Legacy` with a
+/// WHPX VP exit error (any code). Nothing else is retried.
+pub fn retry_with_compat(in_use: WhpxProfile, qemu_exited: bool, log: &str) -> bool {
+    in_use == WhpxProfile::Legacy && qemu_exited && log.contains(WHPX_VP_EXIT_ERROR)
+}
+
 /// Everything needed to describe one VM boot.
 pub struct Launch<'a> {
     pub name: &'a str,
@@ -481,6 +634,8 @@ pub struct Launch<'a> {
     pub qmp: &'a Endpoint,
     pub audio: Option<&'a Audio>,
     pub gpu: Option<&'a Gpu>,
+    /// Only used for x86_64 guests under WHPX.
+    pub whpx_profile: WhpxProfile,
 }
 
 #[derive(Default)]
@@ -510,18 +665,16 @@ pub fn build_args(l: &Launch) -> Result<Vec<String>> {
         // QEMU's WHPX documentation launches arm64 guests with `-M virt -cpu host`.
         (Arch::Aarch64, Accel::Whpx) => ("virt", "whpx", "host"),
         (Arch::X86_64, Accel::Kvm) => ("q35", "kvm", "host"),
-        // `host` isn't dependable under WHPX; `max` exposes what it supports.
-        // kernel-irqchip=off avoids known WHPX interrupt-controller issues.
-        (Arch::X86_64, Accel::Whpx) => ("q35", "whpx,kernel-irqchip=off", "max"),
+        // No CPU model works on every WHPX host: `max` fails on some CPUs, Haswell
+        // hangs under nested virtualization. See `retry_with_compat`.
+        (Arch::X86_64, Accel::Whpx) => l.whpx_profile.parts(),
         (arch, accel) => bail!(
             "no accelerated machine configuration for {} guests under {}",
             arch.as_str(),
             accel.name()
         ),
     };
-    // virtio-fs's server reaches guest RAM through a shared mapping of it, so
-    // the RAM has to be a shareable object. POSIX shm, as macOS has no memfd; on
-    // HVF it boots as fast as plain RAM and copies at the same speed.
+    // The virtio-fs server maps guest RAM, so it must be a shareable object.
     let shared_ram = l.share.is_some();
     a.kv(
         "-machine",
@@ -586,8 +739,7 @@ pub fn build_args(l: &Launch) -> Result<Vec<String>> {
     a.kv("-device", "virtio-rng-pci".into());
 
     if let Some(socket) = l.share {
-        // The server is already listening on `socket`. Its RAM is shared as
-        // memfd on Linux and POSIX shm on macOS, which has no memfd.
+        // memfd on Linux, POSIX shm on macOS.
         a.kv(
             "-object",
             format!(
@@ -638,17 +790,23 @@ pub fn build_args(l: &Launch) -> Result<Vec<String>> {
     Ok(a.0)
 }
 
-/// Start QEMU detached from this process: it must outlive `vmmbox run`, and
-/// must not die with the terminal. Output goes to `log`.
-pub fn spawn(qemu: &Qemu, args: &[String], log: &Path) -> Result<Child> {
-    let mut cmd = Command::new(&qemu.system);
-    cmd.args(args);
+/// Start QEMU detached, in the VM's directory `dir` and unable to write a core
+/// file; its output goes to `log`.
+pub fn spawn(qemu: &Qemu, args: &[String], dir: &Path, log: &Path) -> Result<Child> {
+    let mut cmd = qemu.command(&qemu.system);
+    cmd.args(args).current_dir(dir);
+    crate::proc::disable_core_dumps(&mut cmd);
     crate::proc::spawn_detached(&mut cmd, log)
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    const WINDOWS_X86: Platform = Platform {
+        os: Os::Windows,
+        arch: Arch::X86_64,
+    };
 
     #[cfg(unix)]
     fn launch<'a>(
@@ -673,6 +831,7 @@ mod tests {
             qmp: endpoint,
             audio: None,
             gpu: None,
+            whpx_profile: WhpxProfile::Legacy,
         }
     }
 
@@ -910,15 +1069,49 @@ mod tests {
         assert!(has_pair(&args, "-cpu", "max"));
     }
 
+    #[test]
+    fn whpx_profiles_pick_the_cpu_and_the_interrupt_controller() {
+        for (profile, accel, cpu) in [
+            (WhpxProfile::Legacy, "whpx,kernel-irqchip=off", "max"),
+            (WhpxProfile::Compat, "whpx", "Haswell"),
+        ] {
+            let mut l = launch(WINDOWS_X86, &Endpoint::Unavailable, None);
+            l.whpx_profile = profile;
+            let args = build_args(&l).unwrap();
+            assert!(has_pair(&args, "-machine", "q35"));
+            assert!(has_pair(&args, "-accel", accel), "{profile:?}");
+            assert!(has_pair(&args, "-cpu", cpu), "{profile:?}");
+            assert_eq!(args.iter().filter(|a| *a == "-accel").count(), 1);
+            assert_eq!(args.iter().filter(|a| *a == "-cpu").count(), 1);
+        }
+    }
+
+    /// The profile is for x86_64 WHPX only: every other arm is left alone.
+    #[test]
+    fn whpx_profile_does_not_touch_other_launches() {
+        for (os, arch) in [
+            (Os::Linux, Arch::X86_64),
+            (Os::Linux, Arch::Aarch64),
+            (Os::Mac, Arch::Aarch64),
+            (Os::Windows, Arch::Aarch64),
+        ] {
+            let ep = Endpoint::Unix("/tmp/s.sock".into());
+            let platform = Platform { os, arch };
+            let mut l = launch(platform, &ep, None);
+            l.whpx_profile = WhpxProfile::Legacy;
+            let legacy = build_args(&l).unwrap();
+            l.whpx_profile = WhpxProfile::Compat;
+            let compat = build_args(&l).unwrap();
+            assert_eq!(legacy, compat);
+            assert!(!compat.iter().any(|a| a.contains("irqchip")));
+            assert!(!compat.iter().any(|a| a == "Haswell"));
+        }
+    }
+
     /// Windows gets no control channel (see qmp.rs), not a pipe QEMU would wait on.
-    #[cfg(unix)]
     #[test]
     fn no_control_channel_means_no_qmp_arguments() {
-        let platform = Platform {
-            os: Os::Windows,
-            arch: Arch::X86_64,
-        };
-        let args = build_args(&launch(platform, &Endpoint::Unavailable, None)).unwrap();
+        let args = build_args(&launch(WINDOWS_X86, &Endpoint::Unavailable, None)).unwrap();
         assert!(!args.iter().any(|a| a == "-qmp"));
         assert!(!args.iter().any(|a| a.contains("id=qmp")));
         assert!(!args.iter().any(|a| a.starts_with("pipe,")));
@@ -926,7 +1119,6 @@ mod tests {
         assert!(has_pair(&args, "-accel", "whpx,kernel-irqchip=off"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_unix_socket_endpoint_gets_the_control_channel() {
         let ep = Endpoint::Unix("/tmp/vmmbox-501/ubuntu.sock".into());
@@ -1163,7 +1355,7 @@ mod locate_tests {
 
     #[test]
     fn the_first_name_wins_anywhere_and_the_next_is_the_fallback() {
-        let root = std::env::temp_dir().join(format!("vmmbox-qemu-find-{}", std::process::id()));
+        let root = crate::testutil::temp_dir("qemu-find");
         let (a, b) = (root.join("a"), root.join("b"));
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
@@ -1182,5 +1374,312 @@ mod locate_tests {
         std::fs::write(b.join(&system), b"").unwrap();
         assert_eq!(find_first(&names, own, extra), Some(b.join(&system)));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qemu_starts_in_the_vm_directory_with_core_dumps_off() {
+        let dir = crate::testutil::temp_dir("qemu-spawn");
+        let log = dir.join("qemu.log");
+        // A shell stands in for QEMU and reports what it was started with.
+        let fake = Qemu::new(PathBuf::from("sh"), PathBuf::new(), None);
+        let args = [
+            "-c".to_string(),
+            "echo $(ulimit -Sc) $(ulimit -Hc) $(pwd -P)".to_string(),
+        ];
+        spawn(&fake, &args, &dir, &log).unwrap().wait().unwrap();
+        let out = std::fs::read_to_string(&log).unwrap();
+        let want = format!("0 0 {}", dir.canonicalize().unwrap().display());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.trim(), want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qemu_found_through_a_relative_path_entry_still_starts() {
+        // A directory relative to the working directory, as a relative PATH
+        // entry would name it.
+        let rel = PathBuf::from(format!("vmmbox-qemu-rel-{}", std::process::id()));
+        std::fs::create_dir_all(&rel).unwrap();
+        let name = "vmmbox-test-relative-qemu".to_string();
+        crate::testutil::write_script(&rel, &name, "echo started");
+        let found = find_first(std::slice::from_ref(&name), std::slice::from_ref(&rel), &[]);
+
+        let vm_dir = crate::testutil::temp_dir("qemu-rel-vm");
+        let log = vm_dir.join("qemu.log");
+        let status = found.clone().map(|system| {
+            let fake = Qemu::new(system, PathBuf::new(), None);
+            spawn(&fake, &[], &vm_dir, &log).unwrap().wait().unwrap()
+        });
+        let out = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&rel);
+        let _ = std::fs::remove_dir_all(&vm_dir);
+
+        let found = found.expect("found in the relative directory");
+        assert!(found.is_absolute(), "{}", found.display());
+        assert!(status.unwrap().success());
+        assert_eq!(out.trim(), "started");
+    }
+}
+
+#[cfg(test)]
+mod bundle_locate_tests {
+    use super::*;
+
+    const LINUX: Platform = Platform {
+        os: Os::Linux,
+        arch: Arch::X86_64,
+    };
+
+    fn scratch(tag: &str) -> (Paths, PathBuf) {
+        let root = crate::testutil::temp_dir(&format!("locate-{tag}"));
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        (Paths::with_root(root.clone()), root)
+    }
+
+    fn touch(dir: &Path, name: &str) -> PathBuf {
+        let p = dir.join(exe_name(name));
+        std::fs::write(&p, b"").unwrap();
+        p
+    }
+
+    #[test]
+    fn a_bundle_asked_for_by_name_is_found_only_in_its_own_directory() {
+        let (paths, root) = scratch("own-only");
+        let err = Qemu::locate(LINUX, &paths, Search::OwnOnly)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("vmmbox setup"), "{err}");
+
+        touch(&paths.bin(), "qemu-system-x86_64");
+        let err = Qemu::locate(LINUX, &paths, Search::OwnOnly)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("qemu-img"),
+            "an emulator alone is not a bundle: {err}"
+        );
+
+        let img = touch(&paths.bin(), "qemu-img");
+        let q = Qemu::locate(LINUX, &paths, Search::OwnOnly).unwrap();
+        assert_eq!(q.system, paths.bin().join(exe_name("qemu-system-x86_64")));
+        assert_eq!(q.img, img);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn own_directory_comes_first_unless_the_system_is_forced() {
+        let (paths, root) = scratch("order");
+        let system = touch(&paths.bin(), "qemu-system-x86_64");
+        touch(&paths.bin(), "qemu-img");
+        let q = Qemu::locate(LINUX, &paths, Search::OwnThenSystem).unwrap();
+        assert_eq!(q.system, system);
+        // Whatever the machine has, an installed bundle is not what
+        // VMMBOX_QEMU=system finds.
+        if let Ok(q) = Qemu::locate(LINUX, &paths, Search::SystemOnly) {
+            assert!(!q.system.starts_with(paths.bin()), "{}", q.system.display());
+            assert!(!q.img.starts_with(paths.bin()), "{}", q.img.display());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_bundles_directory_is_put_on_path_only_on_windows() {
+        let (paths, root) = scratch("pathdir");
+        let bin = paths.bin();
+        let qemu = bin.join("qemu-system-x86_64.exe");
+        assert_eq!(path_dir_for(Os::Windows, &qemu, &bin), Some(bin.clone()));
+        // A system QEMU keeps the environment it was given.
+        let elsewhere = root.join("elsewhere").join("qemu-system-x86_64.exe");
+        assert_eq!(path_dir_for(Os::Windows, &elsewhere, &bin), None);
+        // macOS and Linux bundles find their libraries by relative run paths.
+        assert_eq!(path_dir_for(Os::Linux, &qemu, &bin), None);
+        assert_eq!(path_dir_for(Os::Mac, &qemu, &bin), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn path_gets_the_directory_in_front() {
+        let joined = std::env::join_paths(["/usr/bin", "/bin"]).unwrap();
+        let out = path_with(Path::new("/own/bin"), Some(joined));
+        let dirs: Vec<PathBuf> = std::env::split_paths(&out).collect();
+        assert_eq!(
+            dirs,
+            [
+                PathBuf::from("/own/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin")
+            ]
+        );
+        let out = path_with(Path::new("/own/bin"), None);
+        assert_eq!(
+            std::env::split_paths(&out).collect::<Vec<_>>(),
+            [PathBuf::from("/own/bin")]
+        );
+    }
+
+    /// A script that has been run once, so a "Text file busy" is behind it.
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let p = crate::testutil::write_script(dir, name, body);
+        let mut cmd = Command::new(&p);
+        let child = crate::testutil::spawn_retrying(cmd.stdin(Stdio::null()).stdout(Stdio::null()));
+        child.wait_with_output().unwrap();
+        p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_extra_path_directory_reaches_qemu_and_only_qemu() {
+        let (paths, root) = scratch("env");
+        let sh = script(&paths.bin(), "fake-qemu", "echo $PATH");
+        let q = Qemu::new(sh.clone(), sh.clone(), Some(paths.bin()));
+        let out = q.command(&q.system).output().unwrap();
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(
+            path.starts_with(&format!("{}:", paths.bin().display())),
+            "{path}"
+        );
+        // Without one, QEMU gets this process's PATH untouched.
+        let q = Qemu::new(sh.clone(), sh, None);
+        let out = q.command(&q.system).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            std::env::var("PATH").unwrap()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_qemu_that_prints_nothing_is_called_broken_not_unsupported() {
+        let (paths, root) = scratch("silent");
+        let bin = paths.bin();
+        // A QEMU that exits 0 and says nothing.
+        let silent = script(&bin, "silent", "exit 0");
+        let q = Qemu::new(silent, PathBuf::new(), None);
+        let err = q.require_accel(Accel::Whpx).unwrap_err().to_string();
+        assert!(
+            err.contains("printed nothing") && err.contains("broken"),
+            "{err}"
+        );
+
+        let working = script(
+            &bin,
+            "working",
+            "printf 'Accelerators supported in QEMU binary:\\ntcg\\nwhpx\\n'",
+        );
+        let q = Qemu::new(working, PathBuf::new(), None);
+        q.require_accel(Accel::Whpx).unwrap();
+        let err = q.require_accel(Accel::Kvm).unwrap_err().to_string();
+        assert!(
+            err.contains("does not support the KVM accelerator"),
+            "{err}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod whpx_profile_tests {
+    use super::*;
+
+    #[test]
+    fn any_vp_exit_code_is_recognised_whichever_qemu_printed_it() {
+        // The bundle runs by absolute path; the system QEMU by name.
+        for prog in [
+            r"qemu-system-x86_64.exe",
+            r"C:\Users\me\AppData\Local\vmmbox\bin\qemu-system-x86_64.exe",
+            "/home/me/.local/share/vmmbox/bin/qemu-system-x86_64",
+        ] {
+            for code in [4, 5] {
+                let log = format!("{prog}: WHPX: Unexpected VP exit code {code}\n");
+                assert!(retry_with_compat(WhpxProfile::Legacy, true, &log), "{log}");
+            }
+        }
+    }
+
+    #[test]
+    fn mode_parses_the_environment_value() {
+        assert_eq!(WhpxMode::parse(None).unwrap(), WhpxMode::Auto);
+        assert_eq!(WhpxMode::parse(Some("")).unwrap(), WhpxMode::Auto);
+        assert_eq!(WhpxMode::parse(Some("auto")).unwrap(), WhpxMode::Auto);
+        assert_eq!(WhpxMode::parse(Some("legacy")).unwrap(), WhpxMode::Legacy);
+        assert_eq!(WhpxMode::parse(Some(" COMPAT ")).unwrap(), WhpxMode::Compat);
+        let err = WhpxMode::parse(Some("off")).unwrap_err().to_string();
+        assert!(
+            err.contains("VMMBOX_WHPX_PROFILE") && err.contains("'off'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn auto_starts_with_what_worked_before_else_legacy() {
+        assert_eq!(WhpxMode::Auto.first_choice(None), WhpxProfile::Legacy);
+        assert_eq!(
+            WhpxMode::Auto.first_choice(Some(WhpxProfile::Legacy)),
+            WhpxProfile::Legacy
+        );
+        assert_eq!(
+            WhpxMode::Auto.first_choice(Some(WhpxProfile::Compat)),
+            WhpxProfile::Compat
+        );
+    }
+
+    #[test]
+    fn an_explicit_mode_beats_the_remembered_profile() {
+        for remembered in [None, Some(WhpxProfile::Legacy), Some(WhpxProfile::Compat)] {
+            assert_eq!(
+                WhpxMode::Legacy.first_choice(remembered),
+                WhpxProfile::Legacy
+            );
+            assert_eq!(
+                WhpxMode::Compat.first_choice(remembered),
+                WhpxProfile::Compat
+            );
+        }
+    }
+
+    #[test]
+    fn profile_is_written_as_a_word() {
+        assert_eq!(
+            serde_json::to_string(&WhpxProfile::Compat).unwrap(),
+            "\"compat\""
+        );
+        assert_eq!(
+            serde_json::from_str::<WhpxProfile>("\"legacy\"").unwrap(),
+            WhpxProfile::Legacy
+        );
+    }
+
+    const VP_EXIT: &str = "qemu-system-x86_64.exe: WHPX: Unexpected VP exit code 4";
+
+    #[test]
+    fn a_vp_exit_error_from_legacy_is_retried_with_compat() {
+        assert!(retry_with_compat(WhpxProfile::Legacy, true, VP_EXIT));
+        let log = format!("warning: something\n{VP_EXIT}\nRAX=0000\n");
+        assert!(retry_with_compat(WhpxProfile::Legacy, true, &log));
+    }
+
+    #[test]
+    fn nothing_else_is_retried() {
+        // Compat is already the fallback.
+        assert!(!retry_with_compat(WhpxProfile::Compat, true, VP_EXIT));
+        // QEMU is still running: a log line alone is no reason.
+        assert!(!retry_with_compat(WhpxProfile::Legacy, false, VP_EXIT));
+        // Other failures.
+        assert!(!retry_with_compat(WhpxProfile::Legacy, true, ""));
+        assert!(!retry_with_compat(
+            WhpxProfile::Legacy,
+            true,
+            "qemu-system-x86_64.exe: -accel whpx: failed to initialize whpx: Invalid argument"
+        ));
+        assert!(!retry_with_compat(
+            WhpxProfile::Legacy,
+            true,
+            "WHPX: Failed to emulate MMIO access"
+        ));
     }
 }

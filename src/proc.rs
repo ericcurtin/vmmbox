@@ -3,7 +3,9 @@
 use anyhow::{Context, Result};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{
+    Pid, Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal, System, UpdateKind,
+};
 
 /// Start `cmd` detached from this process: it must outlive vmmbox and must not
 /// die with the terminal. Its output goes to `log`.
@@ -36,6 +38,44 @@ pub fn spawn_detached(cmd: &mut Command, log: &Path) -> Result<Child> {
         .with_context(|| format!("starting {}", cmd.get_program().to_string_lossy()))
 }
 
+/// Keep `cmd`'s process from dumping guest RAM in a crash: RLIMIT_CORE=0, and on
+/// Linux also an empty coredump filter, since a piped handler (systemd-coredump)
+/// ignores the limit. A no-op on Windows.
+pub fn disable_core_dumps(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setrlimit, open, write and close are async-signal-safe and
+        // the closure touches no shared state.
+        unsafe {
+            cmd.pre_exec(|| {
+                let none = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::setrlimit(libc::RLIMIT_CORE, &none) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    // Best effort: absent without CONFIG_ELF_CORE.
+                    let fd = libc::open(
+                        c"/proc/self/coredump_filter".as_ptr(),
+                        libc::O_WRONLY | libc::O_CLOEXEC,
+                    );
+                    if fd >= 0 {
+                        libc::write(fd, b"0".as_ptr().cast(), 1);
+                        libc::close(fd);
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
 fn with_process<T>(pid: u32, f: impl FnOnce(&sysinfo::Process) -> T) -> Option<T> {
     let pid = Pid::from_u32(pid);
     let mut sys = System::new();
@@ -43,11 +83,7 @@ fn with_process<T>(pid: u32, f: impl FnOnce(&sysinfo::Process) -> T) -> Option<T
     sys.process(pid).map(f)
 }
 
-/// Terminate `pid` if it is a virtio-fs server: `virtiofsd` itself (Linux) or
-/// `vmmbox virtiofsd` (macOS). For the latter the command line is checked, not
-/// just the name, so a pid reused by some other `vmmbox` invocation (a
-/// concurrent `vmmbox run`, say) is left alone.
-pub fn kill_virtiofsd(pid: u32) -> bool {
+fn with_cmd<T>(pid: u32, f: impl FnOnce(&Process) -> T) -> Option<T> {
     let pid = Pid::from_u32(pid);
     let mut sys = System::new();
     sys.refresh_processes_specifics(
@@ -55,36 +91,55 @@ pub fn kill_virtiofsd(pid: u32) -> bool {
         true,
         ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
     );
-    sys.process(pid).is_some_and(|p| {
-        let name = p.name().to_string_lossy();
-        let ours = name.contains("vmmbox") && p.cmd().iter().any(|a| a == "virtiofsd");
-        (name == "virtiofsd" || ours) && p.kill()
-    })
+    sys.process(pid).map(f)
 }
 
-/// Whether `pid` is a live QEMU process. Checking the name guards against pid
-/// reuse after a crash: a stale pid must not make us think the VM is running
-/// (or kill something unrelated).
+/// A zombie (exited, not yet reaped) runs nothing and holds no sockets.
+fn running(p: &Process) -> bool {
+    p.status() != ProcessStatus::Zombie
+}
+
+/// `virtiofsd` (Linux) or `vmmbox virtiofsd` (macOS); the command line is
+/// checked for the latter so a pid reused by another `vmmbox` is left alone.
+fn is_virtiofsd_process(p: &Process) -> bool {
+    let name = p.name().to_string_lossy();
+    let ours = name.contains("vmmbox") && p.cmd().iter().any(|a| a == "virtiofsd");
+    name == "virtiofsd" || ours
+}
+
+/// Terminate `pid` if it is a virtio-fs server.
+pub fn kill_virtiofsd(pid: u32) -> bool {
+    with_cmd(pid, |p| is_virtiofsd_process(p) && p.kill()).unwrap_or(false)
+}
+
+/// Whether `pid` is a live virtio-fs server.
+pub fn is_virtiofsd(pid: u32) -> bool {
+    with_cmd(pid, |p| running(p) && is_virtiofsd_process(p)).unwrap_or(false)
+}
+
+fn is_qemu_process(p: &Process) -> bool {
+    p.name()
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .contains("qemu")
+}
+
+/// Whether `pid` is a live QEMU process; the name check guards against pid reuse.
 pub fn is_qemu(pid: u32) -> bool {
+    with_process(pid, |p| running(p) && is_qemu_process(p)).unwrap_or(false)
+}
+
+/// SIGTERM `pid` if it is QEMU (on Windows, end the process).
+pub fn terminate_qemu(pid: u32) -> bool {
     with_process(pid, |p| {
-        p.name()
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .contains("qemu")
+        is_qemu_process(p) && p.kill_with(Signal::Term).unwrap_or_else(|| p.kill())
     })
     .unwrap_or(false)
 }
 
-/// Forcefully terminate `pid` if it is a QEMU process.
+/// SIGKILL `pid` (TerminateProcess on Windows) if it is QEMU.
 pub fn kill_qemu(pid: u32) -> bool {
-    with_process(pid, |p| {
-        p.name()
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .contains("qemu")
-            && p.kill()
-    })
-    .unwrap_or(false)
+    with_process(pid, |p| is_qemu_process(p) && p.kill()).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -95,6 +150,49 @@ mod tests {
     fn current_process_is_not_qemu() {
         assert!(!is_qemu(std::process::id()));
         assert!(!kill_qemu(std::process::id()));
+    }
+
+    #[cfg(unix)]
+    fn stdout_of(cmd: &mut Command) -> String {
+        let out = cmd.stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disable_core_dumps_zeroes_the_childs_limits() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo $(ulimit -Sc) $(ulimit -Hc)"]);
+        disable_core_dumps(&mut cmd);
+        assert_eq!(stdout_of(&mut cmd), "0 0");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disable_core_dumps_clears_the_filter_across_exec() {
+        // What limits a dump piped to a handler, where RLIMIT_CORE is ignored.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cat /proc/self/coredump_filter"]);
+        disable_core_dumps(&mut cmd);
+        assert_eq!(stdout_of(&mut cmd), "00000000");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_detached_keeps_the_core_limit_and_the_directory() {
+        let dir = crate::testutil::temp_dir("proc");
+        let log = dir.join("out.log");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo $(ulimit -Sc) $(pwd -P)"]);
+        cmd.current_dir(&dir);
+        disable_core_dumps(&mut cmd);
+        spawn_detached(&mut cmd, &log).unwrap().wait().unwrap();
+        let out = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (limit, cwd) = out.trim().split_once(' ').unwrap();
+        assert_eq!(limit, "0");
+        assert!(cwd.contains("vmmbox-proc-"), "{cwd}");
     }
 
     #[test]
