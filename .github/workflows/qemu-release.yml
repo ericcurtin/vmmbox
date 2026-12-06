@@ -1,0 +1,53 @@
+name: QEMU release
+
+# A qemu-<version>-r<rev> tag builds the bundles (qemu.yml) and publishes them as
+# a release of that name; the build refuses a tag that differs from
+# packaging/qemu/VERSION. Afterwards run packaging/qemu/pin.sh and commit
+# src/qemu_pins.rs.
+
+on:
+  push:
+    tags: ["qemu-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  qemu:
+    name: qemu
+    uses: ./.github/workflows/qemu.yml
+
+  publish:
+    name: Publish release
+    needs: qemu
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: qemu-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums of every archive
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -l
+          archives=(vmmbox-qemu-*.tar.xz)
+          [ "${#archives[@]}" -eq 4 ] || { echo "::error::expected the four archives, found ${#archives[@]}"; exit 1; }
+          sha256sum "${archives[@]}" | tee SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          . packaging/qemu/VERSION
+          # Not "latest": that is vmmbox's own releases.
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --latest=false \
+            --title "QEMU $QEMU_VERSION for vmmbox (r$BUNDLE_REV)" \
+            --notes "Unmodified upstream QEMU $QEMU_VERSION ($QEMU_URL), the same version on every bundled platform, built with packaging/qemu/build.sh for macOS $MIN_MACOS or newer on Apple silicon, Linux with glibc $MIN_GLIBC or newer on x86_64 and aarch64, and Windows on x86_64. vmmbox downloads these and checks them against SHA-256 values pinned in its source; run packaging/qemu/pin.sh to pin them. SHA256SUMS lists every archive."

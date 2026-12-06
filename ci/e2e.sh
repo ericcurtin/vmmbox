@@ -10,6 +10,10 @@
 #       and checks that `run` fails with a clear error, not a crash. Warns if
 #       the VM boots after all, so the platform can be moved to `boot`.
 #
+# Which QEMU runs: VMMBOX_QEMU_ARCHIVE (CI sets it to qemu.yml's archive) is
+# installed into the scratch VMMBOX_HOME and used; VMMBOX_QEMU=system uses the
+# one on PATH; with neither, vmmbox uses its pinned bundle, else the system's.
+#
 # Everything lives under a scratch VMMBOX_HOME.
 
 set -euo pipefail
@@ -109,10 +113,13 @@ boot_vm() {
 }
 
 stop_vm() {
-	local out
+	local out started
+	started=$SECONDS
 	out="$(vmo stop "$distro")"
 	grep -q "$distro stopped" <<<"$out" || fail "stop did not report the VM as stopped"
-	! grep -q 'did not shut down in time' <<<"$out" || fail "the guest ignored the shutdown request and was powered off"
+	# Power off is bounded (STOP_BUDGET in src/stop.rs).
+	[ $((SECONDS - started)) -lt 30 ] || fail "stop took $((SECONDS - started)) s, the limit is 30 s"
+	! grep -q 'stopped it forcibly' <<<"$out" || fail "the guest did not power off in time and was stopped by force"
 	! qemu_running || fail "QEMU is still running after stop"
 }
 
@@ -131,12 +138,20 @@ expect_status() {
 }
 
 home_work=""
+qemu_bin=""
+qemu_out() { "$qemu_bin" "$@" 2>&1 | tr -d '\r' || true; }
 cleanup() {
 	local status=$?
 	if [ "$status" -ne 0 ]; then
 		touch "$scratch/.diagnosed" # tells the workflow not to repeat this
 		printf '\n==== FAILED (exit %s): diagnostics ====\n' "$status"
 		"$vmmbox" ps -a 2>&1 || true
+		if [ -n "$qemu_bin" ]; then
+			printf '\n---- %s --version\n' "$qemu_bin"
+			qemu_out --version | head -n 3 || true
+			printf -- '---- %s -accel help\n' "$qemu_bin"
+			qemu_out -accel help | head -n 8 || true
+		fi
 		while IFS= read -r log; do
 			printf '\n---- %s (last 60 lines)\n' "$log"
 			tail -n 60 "$log" 2>/dev/null || true
@@ -155,6 +170,35 @@ trap cleanup EXIT
 
 step "vmmbox $("$vmmbox" --version)"
 
+# Install (from the archive) or find the QEMU this run uses, and fail at once if
+# it prints nothing: a broken build that exits 0 silently made a boot hang for the
+# whole step timeout.
+step "QEMU"
+qemu_exe="qemu-system-$want_arch"
+if [ "$windows" = 1 ]; then qemu_exe="$qemu_exe.exe"; fi
+if [ -n "${VMMBOX_QEMU_ARCHIVE:-}" ]; then
+	echo "installing vmmbox's QEMU from $VMMBOX_QEMU_ARCHIVE"
+	vm setup
+	qemu_bin="$VMMBOX_HOME/bin/$qemu_exe"
+	[ -f "$qemu_bin" ] || fail "vmmbox setup did not install $qemu_bin"
+else
+	qemu_bin="$(command -v "$qemu_exe" || true)"
+fi
+if [ -n "$qemu_bin" ]; then
+	qemu_version="$(qemu_out --version)"
+	[ -n "$qemu_version" ] || fail "$qemu_bin printed nothing for --version: this QEMU build is broken"
+	printf 'QEMU: %s\n%s\n' "$qemu_bin" "$qemu_version"
+	qemu_accels="$(qemu_out -accel help)"
+	[ -n "$qemu_accels" ] || fail "$qemu_bin printed nothing for -accel help: this QEMU build is broken"
+	if [ "$mode" = boot ]; then
+		grep -qx "$accel" <<<"$qemu_accels" || fail "$qemu_bin does not list the $accel accelerator: $qemu_accels"
+	fi
+elif [ "$mode" = boot ]; then
+	fail "no $qemu_exe to boot with (on PATH, or installed from VMMBOX_QEMU_ARCHIVE)"
+else
+	echo "no QEMU on this runner (expected for a runner with no hypervisor and no bundle)"
+fi
+
 step "pull $distro"
 vm pull "$distro"
 images="$(vm images)"
@@ -162,13 +206,6 @@ printf '%s\n' "$images"
 grep -qi "$want_arch" <<<"$images" || fail "the pulled image is not $want_arch"
 
 if [ "$mode" = nohw ]; then
-	# macOS: also install vmmbox's own pinned QEMU and check that it runs here.
-	if [ "$accel" = hvf ]; then
-		step "setup: install and run vmmbox's QEMU"
-		vm setup
-		"$VMMBOX_HOME/bin/qemu-system-aarch64" --version || fail "the QEMU bundle does not run"
-	fi
-
 	step "run without a hypervisor must fail cleanly"
 	rc=0
 	out="$(vmo run "$distro")" || rc=$?

@@ -2,33 +2,51 @@
 # Write src/qemu_pins.rs from a published QEMU bundle release.
 #
 #   packaging/qemu/pin.sh [TAG]
+#   packaging/qemu/pin.sh --no-pins
 #
-# TAG defaults to qemu-<QEMU_VERSION>-r<BUNDLE_REV> from VERSION. The archives'
-# checksums are read from the .sha256 files published beside them, so the pin is
-# whatever CI actually built, and the build need not be reproducible. Commit the
-# result: those hashes are what make a downloaded bundle trustworthy.
+# TAG defaults to qemu-<QEMU_VERSION>-r<BUNDLE_REV> from VERSION. Checksums come
+# from the .sha256 files published beside the archives, so the pin is what CI
+# built and the build need not be reproducible. Commit the result: the hashes
+# are what make a downloaded bundle trustworthy.
+#
+# The release must hold the four targets (Windows on Arm has no bundle and uses
+# the system QEMU).
+#
+# --no-pins writes VERSION's constants with an empty table, for a version bump
+# before the new version's release exists.
 set -euo pipefail
 
-HERE="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-# shellcheck source=VERSION
-. "$HERE/VERSION"
+# shellcheck source=lib.sh
+. "$(dirname -- "$0")/lib.sh"
 REPO="${REPO:-ericcurtin/vmmbox}"
-TAG="${1:-qemu-$QEMU_VERSION-r$BUNDLE_REV}"
 OUT="$HERE/../../src/qemu_pins.rs"
-TARGETS=(aarch64-apple-darwin)
+REQUIRED=(aarch64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-msvc)
 
-die() { printf 'pin.sh: %s\n' "$*" >&2; exit 1; }
+no_pins=0
+TAG="qemu-$QEMU_VERSION-r$BUNDLE_REV"
+case "${1:-}" in
+--no-pins) no_pins=1 ;;
+-h | --help) sed -n '2,/^set /p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+-*) die "unknown option: $1" ;;
+?*) TAG="$1" ;;
+esac
 
 pins=""
-for target in "${TARGETS[@]}"; do
-	name="vmmbox-qemu-$QEMU_VERSION-r$BUNDLE_REV-$target.tar.gz"
-	url="https://github.com/$REPO/releases/download/$TAG/$name.sha256"
-	line="$(curl -fsSL "$url")" || die "could not fetch $url"
-	hash="${line%% *}"
-	[[ "$hash" =~ ^[0-9a-f]{64}$ ]] || die "$url did not start with a SHA-256: $line"
-	pins+="    (\"$target\", \"$hash\"),"$'\n'
-done
+if [ "$no_pins" = 0 ]; then
+	fetch() {
+		local target="$1" name url line hash
+		name="vmmbox-qemu-$QEMU_VERSION-r$BUNDLE_REV-$target.tar.xz"
+		url="https://github.com/$REPO/releases/download/$TAG/$name.sha256"
+		line="$(curl -fsSL "$url")" || die "could not fetch $url"
+		hash="${line%% *}"
+		[[ "$hash" =~ ^[0-9a-f]{64}$ ]] || die "$url did not start with a SHA-256: $line"
+		pins+="    (\"$target\", \"$hash\"),"$'\n'
+	}
+	for target in "${REQUIRED[@]}"; do fetch "$target"; done
+fi
 
+glibc_major="${MIN_GLIBC%%.*}"
+glibc_minor="${MIN_GLIBC#*.}"
 cat > "$OUT" <<RS
 //! The QEMU bundle this vmmbox release installs.
 //!
@@ -36,20 +54,25 @@ cat > "$OUT" <<RS
 //! release's published checksums. Do not edit by hand: the hashes are what
 //! make a downloaded bundle trustworthy.
 
-/// Upstream QEMU version in the bundle.
+/// Upstream QEMU version in the bundle, the same on every platform.
 pub const VERSION: &str = "$QEMU_VERSION";
 /// Bundle revision: bumped when only the build recipe changes.
 pub const REV: u32 = $BUNDLE_REV;
-/// The oldest macOS major version the bundle runs on.
+/// The oldest macOS major version the macOS bundle runs on.
 pub const MIN_MACOS: u32 = $MIN_MACOS;
+/// The oldest glibc (major, minor) the Linux bundles run on.
+pub const MIN_GLIBC: (u32, u32) = ($glibc_major, $glibc_minor);
 
 /// SHA-256 of each published archive, by target. A target with no entry has no
 /// bundle, and vmmbox uses the QEMU it finds on the system instead.
 pub const PINS: &[(&str, &str)] = &[
 $pins];
 RS
-# The file must pass `cargo fmt --check`, which formats a one-entry table
-# differently from a longer one, so let rustfmt write it.
+# cargo fmt --check formats the table by its length: let rustfmt write it.
 command -v rustfmt >/dev/null 2>&1 || die "rustfmt is needed to format $OUT"
 rustfmt --edition 2024 "$OUT"
-printf 'pin.sh: wrote %s for %s\n' "$OUT" "$TAG" >&2
+if [ "$no_pins" = 1 ]; then
+	printf 'pin.sh: wrote %s for QEMU %s r%s with no pins\n' "$OUT" "$QEMU_VERSION" "$BUNDLE_REV" >&2
+else
+	printf 'pin.sh: wrote %s for %s\n' "$OUT" "$TAG" >&2
+fi

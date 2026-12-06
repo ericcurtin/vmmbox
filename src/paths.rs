@@ -48,6 +48,8 @@ impl Paths {
                 .context("could not determine the user data directory; set VMMBOX_HOME")?
                 .join("vmmbox"),
         };
+        // QEMU runs in the VM's directory, so every path it gets must be absolute.
+        let root = std::path::absolute(&root).unwrap_or(root);
         Ok(Self { root })
     }
 

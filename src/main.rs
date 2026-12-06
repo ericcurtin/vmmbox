@@ -20,6 +20,7 @@ mod qmp;
 mod resources;
 mod share;
 mod ssh;
+mod stop;
 #[cfg(test)]
 mod testutil;
 mod tools;
@@ -107,12 +108,19 @@ enum Command {
     },
     /// List the VMs you have created, running or not
     #[command(visible_alias = "list")]
-    Ls,
+    Ls {
+        /// Print one JSON array for programs to read, instead of a table
+        #[arg(long)]
+        json: bool,
+    },
     /// List running VMs
     Ps {
         /// Show stopped VMs too
         #[arg(short, long)]
         all: bool,
+        /// Print one JSON array for programs to read, instead of a table
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -142,8 +150,8 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             root,
             debug,
         } => virtiofs::serve(&socket, &root, debug).map(|()| 0),
-        Command::Ls => commands::ps(true).map(|()| 0),
-        Command::Ps { all } => commands::ps(all).map(|()| 0),
+        Command::Ls { json } => commands::ps(true, json).map(|()| 0),
+        Command::Ps { all, json } => commands::ps(all, json).map(|()| 0),
         Command::Rmi { image } => commands::rmi(&image).map(|()| 0),
         Command::Rm { force, name } => commands::rm(&name, force).map(|()| 0),
     }
@@ -184,8 +192,34 @@ mod tests {
 
     #[test]
     fn ls_and_list_both_list_created_vms() {
-        assert!(matches!(parse(&["ls"]), Command::Ls));
-        assert!(matches!(parse(&["list"]), Command::Ls));
+        assert!(matches!(parse(&["ls"]), Command::Ls { json: false }));
+        assert!(matches!(parse(&["list"]), Command::Ls { json: false }));
+    }
+
+    #[test]
+    fn ps_and_ls_take_json() {
+        assert!(matches!(
+            parse(&["ls", "--json"]),
+            Command::Ls { json: true }
+        ));
+        assert!(matches!(
+            parse(&["list", "--json"]),
+            Command::Ls { json: true }
+        ));
+        assert!(matches!(
+            parse(&["ps", "--json"]),
+            Command::Ps {
+                all: false,
+                json: true
+            }
+        ));
+        assert!(matches!(
+            parse(&["ps", "-a", "--json"]),
+            Command::Ps {
+                all: true,
+                json: true
+            }
+        ));
     }
 
     #[test]
@@ -256,9 +290,15 @@ mod tests {
 
     #[test]
     fn ps_still_lists_only_running_vms_unless_asked() {
-        assert!(matches!(parse(&["ps"]), Command::Ps { all: false }));
-        assert!(matches!(parse(&["ps", "-a"]), Command::Ps { all: true }));
-        assert!(matches!(parse(&["ps", "--all"]), Command::Ps { all: true }));
+        assert!(matches!(parse(&["ps"]), Command::Ps { all: false, .. }));
+        assert!(matches!(
+            parse(&["ps", "-a"]),
+            Command::Ps { all: true, .. }
+        ));
+        assert!(matches!(
+            parse(&["ps", "--all"]),
+            Command::Ps { all: true, .. }
+        ));
     }
 
     #[test]
