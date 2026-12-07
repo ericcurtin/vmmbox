@@ -1,76 +1,170 @@
 name: QEMU bundle
 
-# Builds vmmbox's own QEMU for Apple silicon Macs from the pinned upstream
-# tarball (no patches) and publishes it. Pushing a tag qemu-<version>-r<rev> publishes a
-# release with that name; the tag must match packaging/qemu/VERSION. Running it
-# by hand only builds and tests, and keeps the archives as workflow artifacts.
+# Builds vmmbox's own QEMU for macOS, Linux and Windows x86_64 from the pinned
+# upstream tarball (no patches, one version: packaging/qemu/VERSION) and tests
+# it. Windows on Arm has none: QEMU does not build with MSYS2's CLANGARM64, so
+# vmmbox uses the system's QEMU there.
 #
-# After a release, run packaging/qemu/pin.sh and commit src/qemu_pins.rs: that
-# is what makes vmmbox install the bundle.
+#   - ci.yml calls it: the e2e jobs install these archives via VMMBOX_QEMU_ARCHIVE.
+#   - By hand (workflow_dispatch): builds and tests, keeping the archives as artifacts.
+#   - qemu-release.yml calls it on a qemu-<version>-r<rev> tag and publishes the
+#     artifacts; publishing lives there because a called workflow cannot have
+#     more permissions than its caller.
+#
+# After a release, run packaging/qemu/pin.sh and commit src/qemu_pins.rs, which
+# is what makes vmmbox download the bundles.
+#
+# Archives are cached by a hash of packaging/qemu/, so a build happens only when
+# QEMU or the recipe changes (a pull request's caches stay in that pull request).
+#
+# Each artifact is qemu-<target>: vmmbox-qemu-<version>-r<rev>-<target>.tar.xz
+# and its .sha256 file.
 
 on:
-  push:
-    tags: ["qemu-*"]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 env:
-  # Everything built here, and the Homebrew libraries bundled into it, must run
-  # on the macOS named as MIN_MACOS in packaging/qemu/VERSION; smoke-test.sh
-  # checks that they do.
+  # Must match MIN_MACOS in packaging/qemu/VERSION (smoke-test.sh checks).
   MACOSX_DEPLOYMENT_TARGET: "15.0"
 
 jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
+    # A cold Windows build (MSYS2's slow toolchain) takes about an hour; Linux
+    # and macOS 10 to 30 minutes.
+    timeout-minutes: ${{ matrix.timeout }}
+    # Linux builds in Ubuntu 22.04, the glibc floor (MIN_GLIBC in
+    # packaging/qemu/VERSION): the digest is the multi-arch index, so each runner
+    # gets its own image. No container on macOS and Windows.
+    container: ${{ matrix.container }}
+    defaults:
+      run:
+        # On Windows: the MSYS2 shell that the setup step creates.
+        shell: ${{ matrix.shell || 'bash' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
+        # The check job reuses this list (YAML anchor).
+        include: &targets
           - target: aarch64-apple-darwin
             runner: macos-15
+            timeout: 60
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            container: &ubuntu ubuntu@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+            timeout: 60
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            container: *ubuntu
+            timeout: 60
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            msystem: UCRT64
+            shell: msys2 {0}
+            timeout: 120
     steps:
-      - uses: actions/checkout@v4
-      - name: Install build dependencies
+      # The container is bare: actions/cache needs tar and zstd, and checkout git.
+      - name: Prepare the container
+        if: matrix.container
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ca-certificates git tar xz-utils zstd
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # A tag publishes a release of that name (qemu-release.yml): refuse a wrong
+      # one before an hour is spent. (github.ref is the caller's.)
+      - name: Check the tag names this recipe
+        if: startsWith(github.ref, 'refs/tags/qemu-')
+        shell: bash
+        run: |
+          . packaging/qemu/VERSION
+          want="qemu-$QEMU_VERSION-r$BUNDLE_REV"
+          [ "$GITHUB_REF_NAME" = "$want" ] || { echo "::error::tag $GITHUB_REF_NAME, but packaging/qemu/VERSION says $want"; exit 1; }
+
+      - name: Restore the built archive
+        id: cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: dist
+          key: qemu-${{ matrix.target }}-${{ hashFiles('packaging/qemu/**') }}
+
+      - name: Install build dependencies (macOS)
+        if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'macOS'
         run: brew install glib pixman libslirp zstd ninja meson pkg-config
+
+      - name: Install build dependencies (Linux)
+        if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
+        run: packaging/qemu/deps-linux.sh
+
+      - name: Set up MSYS2
+        if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: ${{ matrix.msystem }}
+          # The runner's MSYS2 is a snapshot.
+          update: true
+
+      - name: Install build dependencies (Windows)
+        if: steps.cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        run: packaging/qemu/deps-msys2.sh
+
+      # build.sh ends by running smoke-test.sh on the install tree.
       - name: Build, bundle and test
+        if: steps.cache.outputs.cache-hit != 'true'
         run: packaging/qemu/build.sh ${{ matrix.target }} --out dist
-      - uses: actions/upload-artifact@v4
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: qemu-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
-  publish:
-    name: Publish release
+  # The archive on a machine without the build dependencies (bare Ubuntu 22.04
+  # container, Git Bash with MSYS2 out of PATH): proof that a bundle is
+  # self-contained, for a fresh build and a cached one alike.
+  check:
+    name: Check ${{ matrix.target }}
     needs: build
-    if: startsWith(github.ref, 'refs/tags/qemu-')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: *targets
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      # Only what unpacking needs: the bundle must bring the rest (glibc is all it may take from the host).
+      - name: Prepare the container
+        if: matrix.container
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ca-certificates xz-utils
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: qemu-${{ matrix.target }}
           path: dist
-          merge-multiple: true
-      - name: Check the tag names this recipe
+
+      - name: Unpack and run the smoke test
+        shell: bash
         run: |
-          . packaging/qemu/VERSION
-          want="qemu-$QEMU_VERSION-r$BUNDLE_REV"
-          [ "$GITHUB_REF_NAME" = "$want" ] || { echo "tag $GITHUB_REF_NAME, but packaging/qemu/VERSION says $want" >&2; exit 1; }
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          . packaging/qemu/VERSION
-          ls -l dist
-          # Not "latest": that label belongs to vmmbox's own releases.
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --latest=false \
-            --title "QEMU $QEMU_VERSION for vmmbox (r$BUNDLE_REV)" \
-            --notes "Unmodified upstream QEMU $QEMU_VERSION (https://download.qemu.org/qemu-$QEMU_VERSION.tar.xz), built with packaging/qemu/build.sh for macOS $MIN_MACOS or newer. vmmbox downloads these and checks them against SHA-256 values pinned in its source; run packaging/qemu/pin.sh to pin them."
+          set -euo pipefail
+          archives=(dist/vmmbox-qemu-*-${{ matrix.target }}.tar.xz)
+          [ "${#archives[@]}" -eq 1 ] && [ -f "${archives[0]}" ] || { echo "::error::expected one archive for ${{ matrix.target }}, found: ${archives[*]}"; exit 1; }
+          archive="${archives[0]}"
+          (cd dist && sha256sum -c "$(basename "$archive").sha256")
+          mkdir qemu-tree
+          tar -xf "$archive" -C qemu-tree
+          packaging/qemu/smoke-test.sh --runtime-only qemu-tree "${{ matrix.target }}"

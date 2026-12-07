@@ -1,40 +1,46 @@
 #!/usr/bin/env bash
-# Build vmmbox's QEMU bundle from the unmodified upstream release tarball.
+# Build vmmbox's QEMU bundle from the unmodified upstream tarball named in
+# VERSION: no patches, only the configure flags below.
 #
-#   packaging/qemu/build.sh <target> [--work DIR] [--out DIR]
+#   packaging/qemu/build.sh <target> [--work DIR] [--out DIR] [--jobs N]
 #
-#   target   aarch64-apple-darwin
+#   target   the Rust target of the vmmbox binary that uses the bundle (Linux
+#            bundles are built against glibc, not musl)
+#            aarch64-apple-darwin       macOS on Apple silicon (build on macOS)
+#            x86_64-unknown-linux-musl  Linux x86_64 hosts (build on Ubuntu 22.04)
+#            aarch64-unknown-linux-musl Linux aarch64 hosts (build on Ubuntu 22.04)
+#            x86_64-pc-windows-msvc     Windows x86_64 (build in MSYS2 UCRT64)
 #   --work   scratch directory (default: ./build/qemu)
-#   --out    where the .tar.gz and its .sha256 go (default: ./dist)
+#   --out    where the .tar.xz and its .sha256 go (default: ./dist)
+#   --jobs   parallel compile jobs (default: every CPU)
+#   --configure-only
+#            stop after configure, to check the flags without the build
 #
-# No patches and no fork: the inputs are the release tarball pinned in VERSION
-# and the configure flags below. `--without-default-features` keeps the result
-# independent of whatever happens to be installed on the build machine; only the
-# features vmmbox uses are switched on.
-#
-# The archive unpacks into a prefix: bin/, lib/ and share/qemu/ side by side,
-# which is the layout QEMU's relocatable lookups expect (firmware in
-# ../share/qemu, libraries via @executable_path/../lib).
+# The archive unpacks into a prefix: bin/, lib/ (none on Windows: the DLLs sit
+# beside the programs) and share/qemu/. QEMU's own Windows layout is flat (the
+# programs in the prefix, data in share/); the Windows configure flags below
+# restore bin/ and share/qemu/ so every platform has the same one. Windows on
+# Arm has no bundle: QEMU does not build with MSYS2's CLANGARM64 toolchain.
+# Build dependencies: deps-linux.sh and deps-msys2.sh; macOS uses Homebrew (see
+# qemu.yml).
 
 set -euo pipefail
 
-die() {
-	printf 'build.sh: %s\n' "$*" >&2
-	exit 1
-}
+# shellcheck source=lib.sh
+. "$(dirname -- "$0")/lib.sh"
 step() { printf '\n==> %s\n' "$*" >&2; }
-
-HERE="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-# shellcheck source=VERSION
-. "$HERE/VERSION"
 
 TARGET=""
 WORK="$PWD/build/qemu"
 OUT="$PWD/dist"
+JOBS="${JOBS:-}"
+CONFIGURE_ONLY=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--work) WORK="${2:?}"; shift 2 ;;
 	--out) OUT="${2:?}"; shift 2 ;;
+	--jobs) JOBS="${2:?}"; shift 2 ;;
+	--configure-only) CONFIGURE_ONLY=1; shift ;;
 	-h | --help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
 	-*) die "unknown option: $1" ;;
 	*) [ -z "$TARGET" ] || die "one target only"; TARGET="$1"; shift ;;
@@ -42,33 +48,73 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$TARGET" ] || die "usage: $0 <target> (see --help)"
 
-# Per-target settings. KEEP lists the only files kept from share/qemu: the
-# firmware for the architecture vmmbox runs, plus the network boot ROMs QEMU
-# loads by default for virtio-net.
+# SYSTEM_ARCH is the guest architecture, which is also the host's: vmmbox only
+# runs hardware-accelerated guests of its own architecture.
+EXE=""
 case "$TARGET" in
-aarch64-apple-darwin)
-	SYSTEM_TARGET=aarch64-softmmu
-	SYSTEM_BIN=qemu-system-aarch64
-	FLAVOUR=macos
-	# vhost-user is off by default outside Linux, but upstream builds it fine
-	# on macOS. vmmbox needs it for virtio-fs: the host-side file server is a
-	# separate process that QEMU reaches over a vhost-user socket.
-	CONFIGURE_FLAGS=(--enable-tcg --enable-hvf --enable-coreaudio --audio-drv-list=coreaudio --enable-vhost-user)
-	KEEP_FIRMWARE=(edk2-aarch64-code.fd edk2-arm-vars.fd edk2-licenses.txt)
-	;;
+aarch64-apple-darwin) FLAVOUR=macos SYSTEM_ARCH=aarch64 ;;
+x86_64-unknown-linux-musl) FLAVOUR=linux SYSTEM_ARCH=x86_64 ;;
+aarch64-unknown-linux-musl) FLAVOUR=linux SYSTEM_ARCH=aarch64 ;;
+x86_64-pc-windows-msvc) FLAVOUR=windows SYSTEM_ARCH=x86_64 ;;
 *) die "unsupported target: $TARGET" ;;
 esac
 
+# CONFIGURE_FLAGS: the per-platform ones (the shared ones are at configure).
+# KEEP_SHARE: the only files kept from share/qemu, as patterns: the firmware for
+# the architecture plus the network boot ROMs QEMU loads for virtio-net.
+KEEP_X86=('bios*.bin' 'vgabios*.bin' kvmvapic.bin linuxboot_dma.bin multiboot_dma.bin pvh.bin 'efi-*.rom')
+KEEP_ARM=(edk2-aarch64-code.fd edk2-arm-vars.fd edk2-licenses.txt 'efi-*.rom')
 case "$FLAVOUR" in
-macos) [ "$(uname -s)" = Darwin ] || die "$TARGET must be built on macOS" ;;
+macos)
+	[ "$(uname -s)" = Darwin ] || die "$TARGET must be built on macOS"
+	# vhost-user is off by default outside Linux, but builds fine on macOS and
+	# virtio-fs needs it: the file server reaches QEMU over a vhost-user socket.
+	CONFIGURE_FLAGS=(--enable-tcg --enable-hvf --enable-coreaudio --audio-drv-list=coreaudio --enable-vhost-user)
+	FDT=internal
+	;;
+linux)
+	[ "$(uname -s)" = Linux ] || die "$TARGET must be built on Linux"
+	[ "$(uname -m)" = "$SYSTEM_ARCH" ] || die "$TARGET must be built on a $SYSTEM_ARCH machine (no cross-compiling)"
+	# Sound goes through PulseAudio (which PipeWire also serves); ALSA, PipeWire
+	# and the GPU stack use the host's own libraries, so they stay out.
+	CONFIGURE_FLAGS=(--enable-tcg --enable-kvm --enable-vhost-user --enable-pa --audio-drv-list=pa)
+	FDT=system
+	;;
+windows)
+	case "$(uname -s)" in MSYS* | MINGW*) ;; *) die "$TARGET must be built in MSYS2" ;; esac
+	[ "${MSYSTEM:-}" = UCRT64 ] || die "$TARGET must be built in the MSYS2 UCRT64 shell (MSYSTEM is '${MSYSTEM:-}')"
+	EXE=.exe
+	# --enable-whpx fails the build if WHPX cannot be compiled in, instead of
+	# quietly leaving it out. --bindir and --with-suffix override QEMU's Windows
+	# defaults (configs/meson/windows.txt: bindir '' and qemu_suffix '').
+	CONFIGURE_FLAGS=(--enable-tcg --enable-whpx --enable-dsound --audio-drv-list=dsound --bindir=bin --with-suffix=qemu)
+	;;
 esac
+case "$SYSTEM_ARCH" in
+x86_64) KEEP_SHARE=("${KEEP_X86[@]}") ;;
+aarch64)
+	KEEP_SHARE=("${KEEP_ARM[@]}")
+	CONFIGURE_FLAGS+=(--enable-fdt="$FDT")
+	;;
+esac
+SYSTEM_TARGET="$SYSTEM_ARCH-softmmu"
+SYSTEM_BIN="qemu-system-$SYSTEM_ARCH$EXE"
+IMG_BIN="qemu-img$EXE"
 
 sha256_of() {
 	if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
-jobs_count() {
-	if [ "$FLAVOUR" = macos ]; then sysctl -n hw.logicalcpu; else nproc; fi
+default_jobs() {
+	case "$FLAVOUR" in
+	macos) sysctl -n hw.logicalcpu ;;
+	*) nproc ;;
+	esac
 }
+[ -n "$JOBS" ] || JOBS="$(default_jobs)"
+
+TARBALL_NAME="qemu-$QEMU_VERSION.tar.xz"
+QEMU_SHA256="$(awk -v f="$TARBALL_NAME" '$2 == f { print $1 }' "$HERE/qemu-tarballs.sha256")"
+[ -n "$QEMU_SHA256" ] || die "no checksum for $TARBALL_NAME in qemu-tarballs.sha256"
 
 mkdir -p "$WORK" "$OUT"
 WORK="$(CDPATH='' cd -- "$WORK" && pwd)"
@@ -78,7 +124,7 @@ STAGE="$WORK/stage"
 
 # ---------------------------------------------------------------- fetch + verify
 step "Fetching QEMU $QEMU_VERSION"
-TARBALL="$WORK/qemu-$QEMU_VERSION.tar.xz"
+TARBALL="$WORK/$TARBALL_NAME"
 [ -f "$TARBALL" ] || curl -fsSL -o "$TARBALL" "$QEMU_URL"
 got="$(sha256_of "$TARBALL")"
 [ "$got" = "$QEMU_SHA256" ] || die "checksum mismatch for $TARBALL: expected $QEMU_SHA256, got $got"
@@ -86,57 +132,96 @@ echo "sha256 verified: $got" >&2
 
 rm -rf "${SRC:?}" "${STAGE:?}"
 mkdir -p "$SRC"
-tar -xf "$TARBALL" -C "$SRC" --strip-components=1
-
-# ---------------------------------------------------------------- python deps
-# QEMU's configure builds a venv and wants two small pure-Python packages (a
-# test-output formatter and its own QMP client). Use them if present, else make
-# a venv with pinned versions.
-PYTHON="${PYTHON:-python3}"
-if ! "$PYTHON" -c 'import pycotap, importlib.metadata as m; m.version("qemu.qmp")' >/dev/null 2>&1; then
-	step "Installing QEMU's Python build dependencies into a venv"
-	"$PYTHON" -m venv "$WORK/venv"
-	"$WORK/venv/bin/pip" install --quiet pycotap==1.3.1 qemu.qmp==0.0.6
-	PYTHON="$WORK/venv/bin/python3"
-fi
+# MSYS2's tar cannot create the symlinks under roms/ and tests/lcitool/libvirt-ci,
+# which nothing here uses.
+UNPACK_SKIP=()
+[ "$FLAVOUR" != windows ] || UNPACK_SKIP=(--anchored --exclude='qemu-*/roms' --exclude='qemu-*/tests/lcitool/libvirt-ci')
+tar -xf "$TARBALL" -C "$SRC" --strip-components=1 ${UNPACK_SKIP[@]+"${UNPACK_SKIP[@]}"}
 
 # ---------------------------------------------------------------- configure + build
-step "Configuring ($TARGET)"
-if [ "$FLAVOUR" = macos ]; then
+# QEMU's configure needs tomli on Python older than 3.11, and its bundled wheels
+# lack it: use a venv with a pinned version.
+PYTHON="${PYTHON:-python3}"
+if ! "$PYTHON" -c 'import tomllib' >/dev/null 2>&1 && ! "$PYTHON" -c 'import tomli' >/dev/null 2>&1; then
+	step "Installing tomli (QEMU's configure needs it on this Python) into a venv"
+	"$PYTHON" -m venv "$WORK/venv"
+	"$WORK/venv/bin/pip" install --quiet tomli==2.2.1
+	PYTHON="$WORK/venv/bin/python3"
+fi
+case "$FLAVOUR" in
+macos)
 	brew_prefix="$(brew --prefix)"
 	export PKG_CONFIG_PATH="${PKG_CONFIG_PATH:-}:$brew_prefix/lib/pkgconfig:$brew_prefix/share/pkgconfig"
-fi
+	;;
+windows)
+	# A Windows path ("D:/a/..."): QEMU and Meson compare the prefix as text.
+	STAGE_PREFIX="$(cygpath -m "$STAGE")"
+	;;
+esac
+step "Configuring ($TARGET)"
 (
 	cd "$SRC"
 	./configure \
 		--python="$PYTHON" \
-		--prefix="$STAGE" \
+		--prefix="${STAGE_PREFIX:-$STAGE}" \
 		--target-list="$SYSTEM_TARGET" \
 		--without-default-features \
 		--enable-slirp --enable-tools --enable-zstd --enable-pixman \
-		--enable-fdt=internal \
 		"${CONFIGURE_FLAGS[@]}"
-	step "Building"
-	make -j"$(jobs_count)"
+	if [ "$CONFIGURE_ONLY" = 1 ]; then
+		step "Configured; stopping (--configure-only)"
+		exit 0
+	fi
+	step "Building (-j$JOBS)"
+	make -j"$JOBS"
 	step "Installing"
 	make install
 )
 
+if [ "$CONFIGURE_ONLY" = 1 ]; then exit 0; fi
+
+# Where `make install` must have put things (bin/ and share/qemu/ under the
+# prefix): fail here, with the tree, rather than in a later step.
+for f in "bin/$SYSTEM_BIN" "bin/$IMG_BIN"; do
+	[ -f "$STAGE/$f" ] || die_tree "$STAGE" "the build did not install $f"
+done
+[ -d "$STAGE/share/qemu" ] || die_tree "$STAGE" "the build did not install share/qemu"
+
 # ---------------------------------------------------------------- prune
 step "Pruning to what vmmbox uses"
-find "$STAGE/bin" -type f ! -name "$SYSTEM_BIN" ! -name 'qemu-img' -delete
-rm -rf "${STAGE:?}/include" "${STAGE:?}/lib" "${STAGE:?}/share/applications" "${STAGE:?}/share/icons"
+find "$STAGE/bin" -type f ! -name "$SYSTEM_BIN" ! -name "$IMG_BIN" -delete
+rm -rf "${STAGE:?}/include" "${STAGE:?}/lib" "${STAGE:?}/libexec" "${STAGE:?}/var" "${STAGE:?}/share/applications" "${STAGE:?}/share/icons" "${STAGE:?}/share/doc"
 mkdir -p "$STAGE/share/qemu.keep"
-for f in "${KEEP_FIRMWARE[@]}"; do cp "$STAGE/share/qemu/$f" "$STAGE/share/qemu.keep/"; done
-cp "$STAGE"/share/qemu/efi-*.rom "$STAGE/share/qemu.keep/"
+for pattern in "${KEEP_SHARE[@]}"; do
+	found=0
+	for f in "$STAGE"/share/qemu/$pattern; do
+		[ -f "$f" ] || continue
+		cp "$f" "$STAGE/share/qemu.keep/"
+		found=1
+	done
+	[ "$found" = 1 ] || die_tree "$STAGE" "the build installed no share/qemu/$pattern"
+done
 rm -rf "${STAGE:?}/share/qemu"
 mv "$STAGE/share/qemu.keep" "$STAGE/share/qemu"
+find "$STAGE/share" -mindepth 1 -maxdepth 1 ! -name qemu -exec rm -rf {} +
 
 # ---------------------------------------------------------------- bundle libraries
-if [ "$FLAVOUR" = macos ]; then
+case "$FLAVOUR" in
+macos)
 	step "Bundling libraries and signing"
 	"$HERE/bundle-macos.sh" "$STAGE" "$SRC/accel/hvf/entitlements.plist"
-fi
+	;;
+linux)
+	step "Bundling libraries"
+	strip --strip-unneeded "$STAGE/bin/$SYSTEM_BIN" "$STAGE/bin/$IMG_BIN"
+	"$HERE/bundle-linux.sh" "$STAGE"
+	;;
+windows)
+	step "Bundling DLLs"
+	strip --strip-unneeded "$STAGE/bin/$SYSTEM_BIN" "$STAGE/bin/$IMG_BIN"
+	"$HERE/bundle-windows.sh" "$STAGE"
+	;;
+esac
 
 # ---------------------------------------------------------------- notices
 step "Writing licence notices"
@@ -158,15 +243,25 @@ rebuild this bundle, run packaging/qemu/build.sh $TARGET at that commit.
 QEMU is licensed under the GNU General Public License, version 2 (COPYING), with
 parts under other compatible licences; see the source tree. COPYING.LIB is the
 GNU Lesser General Public License that covers parts of it.
-
 NOTICE
-	if [ "$FLAVOUR" = macos ]; then
+	if [ -f "$STAGE/licenses/PACKAGES.txt" ]; then
 		cat <<NOTICE
 
-Bundled libraries (lib/), dynamically linked and replaceable: copied unmodified
-from Homebrew, which builds them from the upstream sources named here.
+Bundled libraries (lib/ or beside the programs), dynamically linked and
+replaceable: copied unmodified from the packages below, which are built from the
+upstream sources their own packaging names. Each package's licence text is in
+licenses/<package>/.
+
 NOTICE
-		for f in glib gettext pcre2 libslirp pixman zstd; do
+		cat "$STAGE/licenses/PACKAGES.txt"
+	fi
+} >"$STAGE/NOTICE.txt"
+if [ "$FLAVOUR" = macos ]; then
+	BREW_LIBS=(glib gettext pcre2 libslirp pixman zstd) # formulae whose libraries are bundled
+	{
+		printf '\nBundled libraries (lib/), dynamically linked and replaceable: copied unmodified\n'
+		printf 'from Homebrew, which builds them from the upstream sources named here.\n\n'
+		for f in "${BREW_LIBS[@]}"; do
 			printf '  %-9s %s\n' "$f" "$(brew list --versions "$f" | awk '{print $2}')"
 		done
 		cat <<'NOTICE'
@@ -180,11 +275,9 @@ NOTICE
 
 Each library's licence text is in licenses/.
 NOTICE
-	fi
-} >"$STAGE/NOTICE.txt"
-if [ "$FLAVOUR" = macos ]; then
+	} >>"$STAGE/NOTICE.txt"
 	mkdir -p "$STAGE/licenses"
-	for f in glib gettext pcre2 libslirp pixman zstd; do
+	for f in "${BREW_LIBS[@]}"; do
 		prefix="$(brew --prefix "$f")"
 		mkdir -p "$STAGE/licenses/$f"
 		for lic in "$prefix"/COPYING* "$prefix"/LICENSE* "$prefix"/LICENCE*; do
@@ -198,9 +291,9 @@ step "Smoke test"
 "$HERE/smoke-test.sh" "$STAGE" "$TARGET"
 
 step "Archiving"
-ARCHIVE="vmmbox-qemu-$QEMU_VERSION-r$BUNDLE_REV-$TARGET.tar.gz"
-# COPYFILE_DISABLE: do not let macOS tar add AppleDouble ._ files.
-(cd "$STAGE" && COPYFILE_DISABLE=1 tar -czf "$OUT/$ARCHIVE" .)
+ARCHIVE="vmmbox-qemu-$QEMU_VERSION-r$BUNDLE_REV-$TARGET.tar.xz"
+# COPYFILE_DISABLE stops macOS tar adding ._ files; -9e because users download these.
+(cd "$STAGE" && COPYFILE_DISABLE=1 XZ_OPT='-9e' tar -cJf "$OUT/$ARCHIVE" .)
 (cd "$OUT" && printf '%s  %s\n' "$(sha256_of "$ARCHIVE")" "$ARCHIVE" >"$ARCHIVE.sha256")
 printf '\n%s\n' "$OUT/$ARCHIVE" >&2
 cat "$OUT/$ARCHIVE.sha256" >&2

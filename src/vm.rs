@@ -48,6 +48,9 @@ pub struct VmState {
     /// is slower and says so. VMs recorded before this field existed have run.
     #[serde(default = "yes")]
     pub booted_before: bool,
+    /// The WHPX profile this VM has reached SSH with; `None` until one has.
+    #[serde(default)]
+    pub whpx_profile: Option<qemu::WhpxProfile>,
 
     // Runtime state, updated on start/stop.
     #[serde(default)]
@@ -116,9 +119,10 @@ impl Vm {
         self.running_pid().is_some()
     }
 
-    /// Record that QEMU is no longer running.
+    /// Record that QEMU is no longer running, and with it the virtio-fs server.
     pub fn mark_stopped(&mut self) -> Result<()> {
         self.state.pid = None;
+        self.state.fsd_pid = None;
         self.state.started_at = None;
         self.save()
     }
@@ -299,6 +303,7 @@ fn build(
         pid: None,
         ssh_port: 0,
         booted_before: false,
+        whpx_profile: None,
         started_at: None,
         cpus: 0,
         memory_bytes: 0,
