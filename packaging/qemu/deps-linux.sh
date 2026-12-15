@@ -13,4 +13,4 @@ apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
 	binutils build-essential ca-certificates curl file git ninja-build patchelf pkg-config \
 	python3 python3-pip python3-tomli python3-venv xz-utils \
-	libfdt-dev libglib2.0-dev libpixman-1-dev libpulse-dev libslirp-dev libzstd-dev
+	libfdt-dev libglib2.0-dev libpulse-dev libslirp-dev libzstd-dev

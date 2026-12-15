@@ -40,6 +40,8 @@ vmmbox ships unmodified upstream QEMU, one version on every bundled platform (`p
 
 The bundles are pinned to the `qemu-11.0.5-r3` release.
 
+A bundle holds only what vmmbox asks QEMU for: the emulator of the host's own architecture, `qemu-img`, and the board and virtio devices listed in `packaging/qemu/devices/`, plus what that board needs itself (no display adapters, no legacy NICs, no other machine types). The Linux bundles have no TCG, since vmmbox only runs KVM guests; the macOS and Windows bundles keep it. A device that `src/qemu.rs` starts to use has to be added to those lists: `packaging/qemu/check-devices.sh`, run by `smoke-test.sh`, fails the bundle build until it is.
+
 ```
 VMMBOX_QEMU=system                 # never use vmmbox's QEMU
 VMMBOX_QEMU_ARCHIVE=/path/vmmbox-qemu-<version>-r<rev>-<target>.tar.xz
