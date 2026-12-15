@@ -61,7 +61,12 @@ pub fn install_hint(os: Os) -> &'static str {
 
 /// The command that serves `root` on `socket`.
 #[cfg(unix)]
-fn server_command(root: &Path, socket: &Path, os: Os) -> Result<std::process::Command> {
+fn server_command(
+    root: &Path,
+    socket: &Path,
+    os: Os,
+    cache: &Path,
+) -> Result<std::process::Command> {
     use anyhow::Context;
     use std::process::Command;
 
@@ -69,7 +74,10 @@ fn server_command(root: &Path, socket: &Path, os: Os) -> Result<std::process::Co
         let bin = find_virtiofsd().context("virtiofsd is not installed")?;
         // SAFETY: getuid and getgid have no preconditions.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        let translate_ids = supports_id_translation(&bin);
+        let translate_ids = crate::capcache::lookup(cache, &bin, "--translate-uid", || {
+            Some(supports_id_translation(&bin).to_string())
+        })
+        .is_some_and(|v| v == "true");
         if !translate_ids {
             // Once: the server restarts when QEMU does without sound or the GPU.
             static WARNED: std::sync::Once = std::sync::Once::new();
@@ -162,7 +170,7 @@ pub fn start(paths: &Paths, vm: &Vm, root: &Path, os: Os) -> Result<(u32, PathBu
     let socket = socket_path(paths, &vm.state.name)?;
     let _ = std::fs::remove_file(&socket);
 
-    let mut cmd = server_command(root, &socket, os)?;
+    let mut cmd = server_command(root, &socket, os, &paths.root().join("capabilities.json"))?;
     let log = vm.dir.join("virtiofsd.log");
     let mut child = crate::proc::spawn_detached(&mut cmd, &log)?;
 

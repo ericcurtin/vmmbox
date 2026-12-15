@@ -16,6 +16,7 @@ vmmbox run ubuntu bash    # pulls, creates and starts the VM as needed
                           # (or ubuntu:24.04, fedora:44)
 vmmbox run fedora         # no command: just start the VM
 vmmbox run agenticlinux   # a bootc OS (or agenticlinux:kde)
+vmmbox run agenticlinux:desktop   # a small OS that boots its own kernel (see Direct boot)
 vmmbox ls                 # also: ps, images, pull, stop, rm, rmi
 vmmbox ls --json          # (or ps --json) one JSON array, for scripts
 ```
@@ -26,6 +27,37 @@ first start, `disk_used_bytes` when the disk file cannot be read.
 AgenticLinux boots as a small cloud image and stages the full OS in the
 background (`journalctl -fu agenticlinux-stage` in the VM). Once `bootc status`
 shows it staged, `vmmbox stop agenticlinux` and run it again.
+
+AgenticLinux variants: `base`, `desktop`, `kde`, `gnome`, `sway`, `cosmic`, `xfce`, `budgie`,
+`fedora44-<variant>` (base, kde, gnome, sway, cosmic, xfce, budgie) and `centos-<variant>` (base, kde, gnome).
+
+## Direct boot (`agenticlinux:desktop`)
+
+`desktop` is an image of a different kind: a plain ext4 disk (qcow2) with its kernel as a second
+file, no bootloader, no initrd, no cloud-init. `vmmbox pull` downloads and checks both
+(`agenticlinux-desktop-<arch>.qcow2` and `.vmlinuz`, each with a `.sha256`); `vmmbox images`
+shows `disk + kernel` for it. Starting it:
+
+* QEMU loads the kernel itself (`-kernel`, `-append`, no `-initrd`, no firmware, no seed disk).
+  On aarch64 that is `virt` with a raw arm64 `Image`.
+* The VM's disk is a thin qcow2 overlay on the pulled image, made in milliseconds, so the image
+  cannot be removed (`rmi`) or replaced by a newer pull while its VM exists; `vmmbox rm` removes the
+  VM and never touches the image. `ls` and `ps` show the overlay's own size.
+* The account, the shared home, the ssh key and sudo are set up by one systemd credential,
+  `vmmbox.setup`: a POSIX sh script that the image's `vmmbox-setup.service` runs as root at every boot,
+  before sshd. It ends by sourcing `/usr/lib/vmmbox/setup.d/*.sh` with `VMMBOX_USER`, `VMMBOX_UID`,
+  `VMMBOX_GID` and `VMMBOX_HOME` (the host home's path in the guest) exported. It travels in an SMBIOS
+  OEM string on x86_64 and on the kernel command line on aarch64 (see `src/direct.rs`).
+* Readiness is the guest's sshd answering its banner on the forwarded port, polled every few
+  milliseconds; the first ssh login is your command. Nothing waits for cloud-init.
+* Stopping asks over ssh first (the image has no udev, so the power button does nothing there).
+* The guest is headless: no sound or GPU device is given to it.
+
+macOS (HVF), Windows (WHPX) and aarch64 hosts build and have unit tests for their argument lists, but
+direct boot was only run on Linux x86_64 with KVM.
+
+`VMMBOX_TIMING=1` prints one line per phase on stderr, with the milliseconds since the command began
+(resolve qemu, ensure image, create VM, start virtiofs, spawn qemu, QMP up, ssh port open, ssh command ok).
 
 ## QEMU
 

@@ -81,9 +81,11 @@ pub const DISTROS: &[Distro] = &[
 /// RHEL major versions with published generic cloud images.
 const RHEL_VERSIONS: &[&str] = &["9", "10"];
 
-/// The AgenticLinux variants with a cloud-init qcow2 in its releases.
+/// The AgenticLinux variants with a qcow2 in its releases: cloud-init disks,
+/// and `desktop`, a disk with a kernel beside it that boots without firmware.
 const AGENTICLINUX_VARIANTS: &[&str] = &[
     "base",
+    "desktop",
     "kde",
     "gnome",
     "sway",
@@ -273,6 +275,16 @@ pub struct Source {
     pub file_name: String,
     pub checksum_url: String,
     pub checksum_algo: Algo,
+    /// The kernel that boots the disk directly, for images that ship one.
+    pub kernel: Option<KernelSource>,
+}
+
+/// Where an image's kernel is, beside its disk; the checksum is SHA-256.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelSource {
+    pub url: String,
+    pub file_name: String,
+    pub checksum_url: String,
 }
 
 impl Distro {
@@ -329,17 +341,48 @@ fn rhel_source(distro: &str, v: &str, arch: Arch) -> Result<Source> {
     })
 }
 
+const AGENTICLINUX_RELEASES: &str =
+    "https://github.com/agenticlinux/agenticlinux/releases/latest/download/";
+
+/// The variants that ship a kernel beside the disk.
+const AGENTICLINUX_KERNEL_VARIANTS: &[&str] = &["desktop"];
+
+// Testing hook, not a feature: `VMMBOX_AGENTICLINUX_URL` replaces the release
+// base URL, e.g. `http://127.0.0.1:8000/` for a directory served by
+// `python3 -m http.server`, so an image can be tried before it is released.
+fn agenticlinux_base() -> String {
+    match std::env::var("VMMBOX_AGENTICLINUX_URL") {
+        Ok(u) if !u.trim().is_empty() => {
+            let mut u = u.trim().to_string();
+            if !u.ends_with('/') {
+                u.push('/');
+            }
+            u
+        }
+        _ => AGENTICLINUX_RELEASES.to_string(),
+    }
+}
+
 /// A small cloud-init disk per variant and architecture (the full image is over
 /// a release asset's 2 GiB) that stages the full OS for the next boot, with its
-/// checksum in a file beside it.
+/// checksum in a file beside it. `desktop` is a whole small OS on a plain ext4
+/// disk with its kernel as a second file, each with its own checksum file.
 fn agenticlinux_source(variant: &str, arch: Arch) -> Source {
+    agenticlinux_source_at(&agenticlinux_base(), variant, arch)
+}
+
+fn agenticlinux_source_at(base: &str, variant: &str, arch: Arch) -> Source {
     let file = format!("agenticlinux-{variant}-{}.qcow2", arch.as_str());
-    simple(
-        "https://github.com/agenticlinux/agenticlinux/releases/latest/download/",
-        &file,
-        &format!("{file}.sha256"),
-        Algo::Sha256,
-    )
+    let mut source = simple(base, &file, &format!("{file}.sha256"), Algo::Sha256);
+    if AGENTICLINUX_KERNEL_VARIANTS.contains(&variant) {
+        let kernel = format!("agenticlinux-{variant}-{}.vmlinuz", arch.as_str());
+        source.kernel = Some(KernelSource {
+            url: format!("{base}{kernel}"),
+            checksum_url: format!("{base}{kernel}.sha256"),
+            file_name: kernel,
+        });
+    }
+    source
 }
 
 fn simple(url_dir: &str, file: &str, sums: &str, algo: Algo) -> Source {
@@ -348,6 +391,7 @@ fn simple(url_dir: &str, file: &str, sums: &str, algo: Algo) -> Source {
         file_name: file.to_string(),
         checksum_url: format!("{url_dir}{sums}"),
         checksum_algo: algo,
+        kernel: None,
     }
 }
 
@@ -409,6 +453,7 @@ pub fn fedora_source(listing: &str, base: &str, v: &str, arch: Arch) -> Result<S
         file_name: file.to_string(),
         checksum_url: format!("{base}{sums}"),
         checksum_algo: Algo::Sha256,
+        kernel: None,
     })
 }
 
@@ -596,6 +641,37 @@ mod tests {
         assert!(Family::AgenticLinux.audio_packages().is_empty());
         assert!(Family::AgenticLinux.gui_packages().is_empty());
         assert_eq!(Family::AgenticLinux.kernel_modules_cmd(), None);
+    }
+
+    #[test]
+    fn the_desktop_variant_has_a_kernel_beside_its_disk() {
+        let r = parse("agenticlinux:desktop").unwrap();
+        assert_eq!(r.version.as_deref(), Some("desktop"));
+        let base = "http://127.0.0.1:8000/";
+        let s = agenticlinux_source_at(base, "desktop", Arch::X86_64);
+        assert_eq!(
+            s.url,
+            "http://127.0.0.1:8000/agenticlinux-desktop-x86_64.qcow2"
+        );
+        assert_eq!(s.checksum_url, format!("{}.sha256", s.url));
+        let k = s.kernel.unwrap();
+        assert_eq!(k.file_name, "agenticlinux-desktop-x86_64.vmlinuz");
+        assert_eq!(
+            k.url,
+            "http://127.0.0.1:8000/agenticlinux-desktop-x86_64.vmlinuz"
+        );
+        assert_eq!(k.checksum_url, format!("{}.sha256", k.url));
+        let k = agenticlinux_source_at(base, "desktop", Arch::Aarch64)
+            .kernel
+            .unwrap();
+        assert!(k.url.ends_with("/agenticlinux-desktop-aarch64.vmlinuz"));
+        // The other variants are a disk and nothing else.
+        assert!(
+            agenticlinux_source_at(base, "kde", Arch::X86_64)
+                .kernel
+                .is_none()
+        );
+        assert!(agenticlinux_source("base", Arch::X86_64).kernel.is_none());
     }
 
     #[test]

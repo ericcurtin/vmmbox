@@ -7,10 +7,11 @@
 
 use crate::checksum::{Algo, Hasher};
 use anyhow::{Context, Result, bail};
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const USER_AGENT: &str = concat!("vmmbox/", env!("CARGO_PKG_VERSION"));
@@ -189,6 +190,18 @@ fn final_content_length(headers: &str) -> Option<u64> {
     })
 }
 
+/// Every download's bar lives here, so downloads that run at the same time
+/// each get their own line instead of overwriting one another.
+fn bars() -> &'static MultiProgress {
+    static BARS: OnceLock<MultiProgress> = OnceLock::new();
+    BARS.get_or_init(|| MultiProgress::with_draw_target(ProgressDrawTarget::stderr()))
+}
+
+/// Print a line on stderr without tearing the progress bars that are on screen.
+pub fn note(line: &str) {
+    bars().suspend(|| eprintln!("{line}"));
+}
+
 /// Single-line progress bar on stderr; silent when it is not a terminal.
 struct Progress {
     bar: ProgressBar,
@@ -197,13 +210,16 @@ struct Progress {
 impl Progress {
     fn new(label: &str, total: Option<u64>) -> Self {
         let total = total.filter(|&t| t > 0);
-        let bar = ProgressBar::with_draw_target(total, ProgressDrawTarget::stderr());
+        let bar = bars().add(ProgressBar::with_draw_target(
+            total,
+            ProgressDrawTarget::hidden(),
+        ));
         if bar.is_hidden() {
             eprintln!("Downloading {label}...");
         }
         let template = match total {
             Some(_) => {
-                "{msg:<20!} [{wide_bar:.cyan/blue}] {bytes:>10}/{total_bytes:<10} {bytes_per_sec:>12}"
+                "{msg:<28!} [{wide_bar:.cyan/blue}] {bytes:>10}/{total_bytes:<10} {bytes_per_sec:>12}"
             }
             None => "{msg} {bytes} {bytes_per_sec}",
         };

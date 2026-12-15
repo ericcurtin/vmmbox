@@ -3,6 +3,12 @@
 //! A VM is named after its distro (one VM per distro) and lives in
 //! `<root>/vms/<name>/`. Its disk is an independent copy of the pulled image,
 //! so re-pulling or deleting the image never affects an existing VM.
+//!
+//! The exception is an image that ships its own kernel (`direct_boot`): copying
+//! its disk would cost time and space for nothing, so the VM's disk is a thin
+//! qcow2 overlay with the pulled image as its read-only backing file. Such an
+//! image cannot be removed or replaced while its VM exists (`using_image`), and
+//! removing the VM never touches the image.
 
 use crate::cloudinit::Seed;
 use crate::fsd;
@@ -30,6 +36,9 @@ pub struct VmState {
     pub user: String,
     pub uid: u32,
     pub gid: u32,
+    /// The user's full name, for the guest account's description.
+    #[serde(default)]
+    pub full_name: String,
     /// The user's home directory in the guest.
     pub guest_home: String,
     /// The host's home directory path. When shared it is mounted at this same
@@ -51,6 +60,11 @@ pub struct VmState {
     /// The WHPX profile this VM has reached SSH with; `None` until one has.
     #[serde(default)]
     pub whpx_profile: Option<qemu::WhpxProfile>,
+    /// Boots the pulled image's kernel directly, with no firmware, bootloader or
+    /// cloud-init seed. The disk is an overlay on the image's disk, which must
+    /// stay where it is. VMs recorded before this existed boot from their disk.
+    #[serde(default)]
+    pub direct_boot: bool,
 
     // Runtime state, updated on start/stop.
     #[serde(default)]
@@ -147,6 +161,32 @@ pub fn load(paths: &Paths, name: &str) -> Result<Option<Vm>> {
     Ok(Some(Vm { dir, state }))
 }
 
+/// The backing file an overlay stores, relative to the VM's directory (and so
+/// to the scratch directory it is built in, a sibling), so that moving the
+/// whole store keeps it valid.
+fn overlay_backing(image: &ImageMeta) -> String {
+    format!(
+        "../../images/{}/{}/{}/disk.qcow2",
+        image.distro, image.version, image.arch
+    )
+}
+
+/// The VM whose disk is built on the pulled image `distro:version` for `arch`,
+/// if there is one.
+pub fn using_image(
+    paths: &Paths,
+    distro: &str,
+    version: &str,
+    arch: crate::host::Arch,
+) -> Result<Option<String>> {
+    // A VM is named after its distro: there is at most one to look at.
+    Ok(load(paths, distro)?
+        .filter(|vm| {
+            vm.state.direct_boot && vm.state.version == version && vm.state.arch == arch.as_str()
+        })
+        .map(|vm| vm.state.name))
+}
+
 pub fn list(paths: &Paths) -> Result<Vec<Vm>> {
     let mut vms = Vec::new();
     let Ok(rd) = std::fs::read_dir(paths.vms()) else {
@@ -215,9 +255,14 @@ fn build(
     // Disk: the largest power of two below the host volume's capacity, sparse.
     let disk_bytes = resources::disk_for(resources::volume_capacity(paths.root())?);
     let disk = dir.join("disk.qcow2");
-    std::fs::copy(base_disk, &disk)
-        .with_context(|| format!("copying {} to {}", base_disk.display(), disk.display()))?;
-    qemu.resize(&disk, disk_bytes)?;
+    let direct_boot = image.kernel.is_some();
+    if direct_boot {
+        qemu.create_overlay(&overlay_backing(image), &disk, disk_bytes)?;
+    } else {
+        std::fs::copy(base_disk, &disk)
+            .with_context(|| format!("copying {} to {}", base_disk.display(), disk.display()))?;
+        qemu.resize(&disk, disk_bytes)?;
+    }
 
     let family = crate::distro::lookup(&image.distro)
         .map(|d| d.family)
@@ -257,31 +302,34 @@ fn build(
 
     let public_key = ssh::generate_keypair(dir)?;
 
-    if platform.arch == crate::host::Arch::Aarch64 {
+    if platform.arch == crate::host::Arch::Aarch64 && !direct_boot {
         // aarch64 guests need UEFI; each VM gets its own variable store.
         let fw = qemu.firmware(platform.os)?;
         qemu::prepare_efi_vars(&fw.vars_template, &dir.join("efi-vars.fd"))?;
     }
 
-    let packages: Vec<&str> = family
-        .audio_packages()
-        .iter()
-        .chain(family.gui_packages())
-        .copied()
-        .collect();
-    let instance_id = format!("vmmbox-{name}-{created_at}");
-    Seed {
-        hostname: name,
-        instance_id: &instance_id,
-        user,
-        ssh_public_key: &public_key,
-        guest_home: &guest_home,
-        host_home: &host_home,
-        share_home: home_shared,
-        packages: &packages,
-        kernel_modules_cmd: family.kernel_modules_cmd(),
+    // A direct boot has no seed disk: the setup script goes in at each boot.
+    if !direct_boot {
+        let packages: Vec<&str> = family
+            .audio_packages()
+            .iter()
+            .chain(family.gui_packages())
+            .copied()
+            .collect();
+        let instance_id = format!("vmmbox-{name}-{created_at}");
+        Seed {
+            hostname: name,
+            instance_id: &instance_id,
+            user,
+            ssh_public_key: &public_key,
+            guest_home: &guest_home,
+            host_home: &host_home,
+            share_home: home_shared,
+            packages: &packages,
+            kernel_modules_cmd: family.kernel_modules_cmd(),
+        }
+        .write_image(&dir.join("seed.img"))?;
     }
-    .write_image(&dir.join("seed.img"))?;
 
     let state = VmState {
         name: name.clone(),
@@ -293,6 +341,7 @@ fn build(
         user: user.name.clone(),
         uid: user.uid,
         gid: user.gid,
+        full_name: user.full_name.clone(),
         guest_home,
         host_home,
         home_shared,
@@ -304,10 +353,91 @@ fn build(
         ssh_port: 0,
         booted_before: false,
         whpx_profile: None,
+        direct_boot,
         started_at: None,
         cpus: 0,
         memory_bytes: 0,
     };
     std::fs::write(dir.join("vm.json"), serde_json::to_vec_pretty(&state)?)?;
     Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::Arch;
+
+    #[test]
+    fn the_backing_path_is_relative_and_reaches_the_image() {
+        let root = crate::testutil::temp_dir("overlay-path");
+        let paths = Paths::with_root(root.clone());
+        let image = ImageMeta {
+            distro: "agenticlinux".into(),
+            version: "desktop".into(),
+            arch: "x86_64".into(),
+            file_name: String::new(),
+            url: String::new(),
+            algo: crate::checksum::Algo::Sha256,
+            sha: String::new(),
+            size: 0,
+            pulled_at: 0,
+            kernel: None,
+        };
+        let backing = overlay_backing(&image);
+        assert!(!backing.starts_with('/'));
+        // From the VM's directory, and from the scratch directory it is made in.
+        let want = paths
+            .image_dir("agenticlinux", "desktop", "x86_64")
+            .join("disk.qcow2");
+        std::fs::create_dir_all(want.parent().unwrap()).unwrap();
+        std::fs::write(&want, b"x").unwrap();
+        for dir in [
+            paths.vm_dir("agenticlinux"),
+            paths.vms().join(".agenticlinux.creating"),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            assert_eq!(
+                std::fs::canonicalize(dir.join(&backing)).unwrap(),
+                std::fs::canonicalize(&want).unwrap()
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn only_a_direct_boot_vm_of_that_image_uses_it() {
+        let root = crate::testutil::temp_dir("using-image");
+        let paths = Paths::with_root(root.clone());
+        let write = |state: &VmState| {
+            let dir = paths.vm_dir(&state.name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("vm.json"), serde_json::to_vec(state).unwrap()).unwrap();
+        };
+        assert_eq!(using_image(&paths, "x", "1", Arch::Aarch64).unwrap(), None);
+        let mut s = crate::testutil::vm_state("x");
+        write(&s);
+        assert_eq!(using_image(&paths, "x", "1", Arch::Aarch64).unwrap(), None);
+        s.direct_boot = true;
+        write(&s);
+        assert_eq!(
+            using_image(&paths, "x", "1", Arch::Aarch64)
+                .unwrap()
+                .as_deref(),
+            Some("x")
+        );
+        assert_eq!(using_image(&paths, "x", "2", Arch::Aarch64).unwrap(), None);
+        assert_eq!(using_image(&paths, "x", "1", Arch::X86_64).unwrap(), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn records_from_before_direct_boot_still_load() {
+        let mut v = serde_json::to_value(crate::testutil::vm_state("x")).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("direct_boot");
+        o.remove("full_name");
+        let s: VmState = serde_json::from_value(v).unwrap();
+        assert!(!s.direct_boot);
+        assert_eq!(s.full_name, "");
+    }
 }

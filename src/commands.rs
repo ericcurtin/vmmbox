@@ -14,6 +14,7 @@ use crate::resources;
 use crate::share::{self, Transport};
 use crate::ssh::Ssh;
 use crate::stop;
+use crate::timing;
 use crate::util::{
     dir_size, format_ago, format_bytes, format_duration, now_secs, sh_quote, table, tail_lines,
 };
@@ -28,6 +29,10 @@ use std::time::{Duration, Instant};
 
 /// How long to wait for a guest to accept SSH after QEMU starts.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
+/// How often the console log is searched for a kernel panic while booting.
+const PANIC_CHECK_EVERY: Duration = Duration::from_secs(2);
+/// Pause between looks at the forwarded SSH port.
+const PORT_POLL: Duration = Duration::from_millis(10);
 /// Lines at the end of QEMU's log searched for a WHPX error.
 const WHPX_LOG_LINES: usize = 50;
 /// The longest the power-off request may take through QMP and through SSH.
@@ -70,14 +75,29 @@ pub fn pull(image: &ImageRef) -> Result<()> {
     let http = Http::new()?;
     match Images::new(&paths).pull(&http, image.distro, &version, platform.arch)? {
         Pulled::Downloaded(m) => println!(
-            "Pulled {} ({}, {})",
+            "Pulled {} ({}, {}{})",
             m.reference(),
             m.arch,
-            format_bytes(m.size)
+            format_bytes(m.total_size()),
+            holds(&m)
         ),
-        Pulled::UpToDate(m) => println!("{} is up to date ({})", m.reference(), m.arch),
+        Pulled::UpToDate(m) => {
+            println!("{} is up to date ({}{})", m.reference(), m.arch, holds(&m))
+        }
     }
     Ok(())
+}
+
+/// `, disk + kernel` for an image with a kernel, nothing for the usual disk.
+fn holds(m: &crate::image::ImageMeta) -> String {
+    match &m.kernel {
+        Some(k) => format!(
+            ", disk {} + kernel {}",
+            format_bytes(m.size),
+            format_bytes(k.size)
+        ),
+        None => String::new(),
+    }
 }
 
 pub fn images() -> Result<()> {
@@ -90,19 +110,26 @@ pub fn images() -> Result<()> {
         );
         return Ok(());
     }
-    let mut rows = vec![vec![
-        "IMAGE".into(),
-        "ARCH".into(),
-        "SIZE".into(),
-        "PULLED".into(),
-    ]];
+    // What each holds is only said where an image is more than a disk.
+    let with_kernels = images.iter().any(|m| m.kernel.is_some());
+    let mut header: Vec<String> = ["IMAGE", "ARCH", "SIZE", "PULLED"]
+        .map(String::from)
+        .to_vec();
+    if with_kernels {
+        header.push("CONTENTS".into());
+    }
+    let mut rows = vec![header];
     for m in images {
-        rows.push(vec![
+        let mut row = vec![
             m.reference(),
             m.arch.clone(),
-            format_bytes(m.size),
+            format_bytes(m.total_size()),
             format_ago(m.pulled_at),
-        ]);
+        ];
+        if with_kernels {
+            row.push(m.contents().into());
+        }
+        rows.push(row);
     }
     print!("{}", table(&rows));
     Ok(())
@@ -122,7 +149,8 @@ pub fn rmi(r: &ImageRef) -> Result<()> {
 }
 
 /// Delete a pulled image, returning the bytes freed. VMs made from it keep
-/// working: each has its own copy of the disk.
+/// working: each has its own copy of the disk. (A VM built on the image itself,
+/// which boots a kernel directly, makes this refuse: see `vm::using_image`.)
 fn remove_image(paths: &Paths, r: &ImageRef, arch: Arch) -> Result<u64> {
     let images = Images::new(paths);
     let version = r.version_or_default();
@@ -353,24 +381,50 @@ fn ensure_running(paths: &Paths, platform: Platform, r: &ImageRef) -> Result<(Vm
 
     // Check every prerequisite up front, before downloading gigabytes.
     platform.check_accel()?;
-    let qemu = prepare_qemu(paths, platform)?;
-    qemu.require_accel(platform.accel())?;
     Ssh::require_client()?;
 
-    let mut vm = match existing {
-        Some(vm) => vm,
+    let (qemu, mut vm) = match existing {
+        Some(vm) => {
+            let qemu = qemu_ready(paths, platform)?;
+            timing::mark("resolve qemu");
+            (qemu, vm)
+        }
         None => {
             let user = host::current_user()?;
             let version = r.version_or_default();
             let images = Images::new(paths);
-            let image = images.ensure(&Http::new()?, r.distro, &version, platform.arch)?;
+            // QEMU and the image are fetched at the same time when both are
+            // missing; each shows its own progress line.
+            let (qemu, image) = std::thread::scope(|s| {
+                let image = s.spawn(|| -> Result<_> {
+                    let image = images.ensure(&Http::new()?, r.distro, &version, platform.arch)?;
+                    timing::mark("ensure image");
+                    Ok(image)
+                });
+                let qemu = qemu_ready(paths, platform);
+                timing::mark("resolve qemu");
+                let image = image
+                    .join()
+                    .unwrap_or_else(|_| bail!("the image download panicked"));
+                (qemu, image)
+            });
+            let (qemu, image) = (qemu?, image?);
             eprintln!("Creating VM '{name}' from {}...", image.reference());
             let base = images.disk_path(&image.distro, &image.version, platform.arch);
-            vm::create(paths, platform, &qemu, &user, &image, &base)?
+            let vm = vm::create(paths, platform, &qemu, &user, &image, &base)?;
+            timing::mark("create VM");
+            (qemu, vm)
         }
     };
     let booted = boot(paths, platform, &qemu, &mut vm)?;
     Ok((vm, Some(booted)))
+}
+
+/// QEMU for this run: vmmbox's own installed if need be, and able to accelerate.
+fn qemu_ready(paths: &Paths, platform: Platform) -> Result<Qemu> {
+    let qemu = prepare_qemu(paths, platform)?;
+    qemu.require_accel(platform.accel())?;
+    Ok(qemu)
 }
 
 fn free_port() -> Result<u16> {
@@ -441,21 +495,71 @@ fn restart_fsd(
     Ok(())
 }
 
+/// The setup script and the kernel command line for a direct boot of `vm`.
+fn direct_boot_plan(platform: Platform, vm: &Vm) -> Result<crate::direct::BootPlan> {
+    let s = &vm.state;
+    let user = host::HostUser {
+        name: s.user.clone(),
+        uid: s.uid,
+        gid: s.gid,
+        full_name: s.full_name.clone(),
+        home: PathBuf::from(&s.host_home),
+    };
+    let key = std::fs::read_to_string(vm.key().with_extension("pub"))
+        .with_context(|| format!("reading the public key in {}", vm.dir.display()))?;
+    let script = crate::direct::Setup {
+        hostname: &s.name,
+        user: &user,
+        ssh_public_key: &key,
+        guest_home: &s.guest_home,
+        host_home: &s.host_home,
+        share_home: s.home_shared,
+    }
+    .script();
+    crate::direct::boot_plan(platform.arch, &s.name, &script)
+}
+
 fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<Booted> {
     let name = vm.state.name.clone();
+    let direct = vm.state.direct_boot;
     let compute = resources::compute();
     let ssh_port = free_port()?;
     let endpoint = Endpoint::for_vm(paths, &name)?;
     endpoint.cleanup();
 
-    let efi = if platform.arch == Arch::Aarch64 {
+    // A direct boot has no firmware at all, and no seed disk.
+    let boot_plan = if direct {
+        Some(direct_boot_plan(platform, vm)?)
+    } else {
+        None
+    };
+    let kernel = if direct {
+        let arch = if vm.state.arch == Arch::Aarch64.as_str() {
+            Arch::Aarch64
+        } else {
+            Arch::X86_64
+        };
+        let k = Images::new(paths).kernel_path(&vm.state.distro, &vm.state.version, arch);
+        if !k.is_file() {
+            bail!(
+                "the kernel of {} is missing ({}); remove the VM with `vmmbox rm {name}` and \
+                 pull the image again",
+                vm.reference(),
+                k.display()
+            );
+        }
+        Some(k)
+    } else {
+        None
+    };
+    let efi = if platform.arch == Arch::Aarch64 && !direct {
         Some(qemu.firmware(platform.os)?.code)
     } else {
         None
     };
     let efi_vars = vm.efi_vars();
     let disk = vm.disk();
-    let seed = vm.seed();
+    let seed = (!direct).then(|| vm.seed());
     let console_log = vm.console_log();
     let host_home = PathBuf::from(&vm.state.host_home);
     // For a virtio-fs share the server must be listening before QEMU starts, and
@@ -479,8 +583,18 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
         vfs_socket = socket;
         Some(vfs_socket.as_path())
     };
-    let mut audio = qemu.audio(platform.os);
-    let mut gpu = qemu.gpu(platform.os);
+    timing::mark("start virtiofs");
+    // An image that boots its own kernel is headless: no sound stack, no GPU.
+    let mut audio = if direct {
+        None
+    } else {
+        qemu.audio(platform.os)
+    };
+    let mut gpu = if direct {
+        Err("none (not used by this image)".to_string())
+    } else {
+        qemu.gpu(platform.os)
+    };
 
     // Only x86_64 guests under WHPX have a choice of profile.
     let whpx_x86 = platform.arch == Arch::X86_64 && platform.accel() == Accel::Whpx;
@@ -491,6 +605,7 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
     };
     let mut profile = mode.first_choice(vm.state.whpx_profile);
 
+    let no_sata = direct && platform.arch == Arch::X86_64 && qemu.q35_can_drop_sata();
     let args_for = |gpu: Option<&Gpu>, audio: Option<&Audio>, profile: WhpxProfile| {
         qemu::build_args(&Launch {
             name: &name,
@@ -498,8 +613,17 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
             cpus: compute.cpus,
             memory_mib: compute.memory_bytes >> 20,
             disk: &disk,
-            seed: &seed,
+            seed: seed.as_deref(),
             efi: efi.as_deref().map(|code| (code, efi_vars.as_path())),
+            direct: kernel
+                .as_deref()
+                .zip(boot_plan.as_ref())
+                .map(|(kernel, plan)| qemu::DirectBoot {
+                    kernel,
+                    cmdline: &plan.cmdline,
+                    smbios_credential: plan.smbios_credential.as_deref(),
+                    no_sata,
+                }),
             ssh_port,
             share,
             console_log: &console_log,
@@ -530,6 +654,7 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
         platform.accel().name().to_uppercase()
     );
     let mut child = qemu::spawn(qemu, &args, &vm.dir, &vm.qemu_log())?;
+    timing::mark("spawn qemu");
 
     vm.state.pid = Some(child.id());
     vm.state.ssh_port = ssh_port;
@@ -540,7 +665,8 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
 
     let ssh = Ssh::for_vm(vm)?;
     eprintln!("Waiting for {name} to boot...");
-    let mut polls = 0u32;
+    let mut last_panic_check = Instant::now();
+    let mut qmp_seen = !timing::enabled();
     loop {
         if let Some(status) = child.try_wait()? {
             // WHPX refused the CPU model: start again with the other profile,
@@ -609,19 +735,45 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
         }
         // A guest that has panicked will never answer SSH: fail now, not at the
         // timeout. Every few seconds only: the console log can be large.
-        polls += 1;
-        if polls.is_multiple_of(5)
-            && let Some(panic) = guest_panic(&vm.console_log())
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            endpoint.cleanup();
-            vm.mark_stopped()?;
-            bail!(
-                "the guest kernel panicked during boot ({panic}); see {}",
-                vm.console_log().display()
-            );
+        if last_panic_check.elapsed() >= PANIC_CHECK_EVERY {
+            last_panic_check = Instant::now();
+            if let Some(panic) = guest_panic(&vm.console_log()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                endpoint.cleanup();
+                vm.mark_stopped()?;
+                bail!(
+                    "the guest kernel panicked during boot ({panic}); see {}",
+                    vm.console_log().display()
+                );
+            }
         }
+        if !qmp_seen && endpoint.is_up() {
+            qmp_seen = true;
+            timing::mark("QMP up");
+        }
+        // First, the guest's sshd: a connection that is answered with its
+        // banner. Polled tightly, so that we are on it within milliseconds.
+        // Only for a direct boot, where the banner is all there is to wait for.
+        if direct {
+            if crate::ssh::banner_ready(ssh_port) {
+                timing::mark("ssh port open");
+                // sshd starts after the setup unit: the account and the key
+                // are there already, and the caller's own ssh command is the
+                // first (and only) login.
+                break;
+            }
+            if started.elapsed() > BOOT_TIMEOUT {
+                bail!(
+                    "{name} is running but its SSH server did not answer within {}s; see {}",
+                    BOOT_TIMEOUT.as_secs(),
+                    vm.console_log().display()
+                );
+            }
+            std::thread::sleep(PORT_POLL);
+            continue;
+        }
+        // A cloud image: log in until it lets us (its user may not exist yet).
         let last_ssh_error = match ssh.probe_detail() {
             Ok(()) => break,
             Err(e) => e,
@@ -633,13 +785,26 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
                 vm.console_log().display()
             );
         }
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(250));
     }
 
     // An explicit profile says nothing about this VM.
     if whpx_x86 && mode == WhpxMode::Auto && vm.state.whpx_profile != Some(profile) {
         vm.state.whpx_profile = Some(profile);
         vm.save()?;
+    }
+
+    if direct {
+        // Nothing else to wait for or to check: see above.
+        fsd.disarm();
+        if !vm.state.booted_before {
+            vm.state.booted_before = true;
+            vm.save()?;
+        }
+        return Ok(Booted {
+            elapsed: started.elapsed(),
+            gpu,
+        });
     }
 
     // SSH is up as soon as the user exists; first-boot configuration (growing
@@ -702,13 +867,22 @@ fn migrate_home(vm: &mut Vm, ssh: &Ssh) -> Result<()> {
     vm.save()
 }
 
+/// `0.8s`, `2.3s`, `45s`: tenths while a boot is quick, whole seconds after.
+fn took(d: Duration) -> String {
+    if d.as_secs() < 10 {
+        format!("{:.1}s", d.as_secs_f64())
+    } else {
+        format!("{}s", d.as_secs())
+    }
+}
+
 fn print_summary(paths: &Paths, platform: Platform, vm: &Vm, booted: &Booted) {
     let s = &vm.state;
     let name = &s.name;
     println!(
-        "Started {name} ({}) in {}s",
+        "Started {name} ({}) in {}",
         vm.reference(),
-        booted.elapsed.as_secs()
+        took(booted.elapsed)
     );
     println!("  CPUs:   {}", s.cpus);
     println!("  Memory: {}", format_bytes(s.memory_bytes));
@@ -771,6 +945,14 @@ impl Drop for FsdGuard {
 /// QMP, or SSH where there is no QMP (Windows) or it fails.
 fn request_shutdown(vm: &Vm, endpoint: &Endpoint, limit: Duration) -> Result<()> {
     let started = Instant::now();
+    // A guest of a direct boot image runs no udev, so nothing there acts on the
+    // power button: ask over SSH first, and press the button if that fails.
+    if vm.state.direct_boot
+        && let Ok(ssh) = Ssh::for_vm(vm)
+        && ssh.power_off(limit.min(SSH_REQUEST_LIMIT)).is_ok()
+    {
+        return Ok(());
+    }
     if endpoint.available() {
         match endpoint.execute("system_powerdown", limit.min(QMP_REQUEST_LIMIT)) {
             Ok(()) => return Ok(()),
@@ -879,6 +1061,17 @@ pub fn run(r: &ImageRef, command: &[String], mode: GuiMode, x11: bool) -> Result
     let (vm, booted) = ensure_running(&paths, platform, r)?;
     let name = &vm.state.name;
     if command.is_empty() {
+        // A direct boot has not logged in yet: make sure it can.
+        if booted.is_some()
+            && vm.state.direct_boot
+            && let Err(why) = Ssh::for_vm(&vm)?.probe_detail()
+        {
+            bail!(
+                "{name} is running but does not accept SSH ({why}); see {}",
+                vm.console_log().display()
+            );
+        }
+        timing::mark("ssh command ok");
         match (&booted, vm.running_pid()) {
             (Some(b), _) => print_summary(&paths, platform, &vm, b),
             (None, Some(pid)) => println!("{name} is already running (pid {pid})"),
@@ -888,7 +1081,7 @@ pub fn run(r: &ImageRef, command: &[String], mode: GuiMode, x11: bool) -> Result
     }
     let ssh = Ssh::for_vm(&vm)?;
     match booted {
-        Some(b) => eprintln!("Started {name} in {}s", b.elapsed.as_secs()),
+        Some(b) => eprintln!("Started {name} in {}", took(b.elapsed)),
         None => await_ssh(&ssh, &vm, BOOT_TIMEOUT.as_secs())?,
     }
     let cwd = guest_cwd(&vm);
@@ -922,6 +1115,11 @@ pub fn run(r: &ImageRef, command: &[String], mode: GuiMode, x11: bool) -> Result
 
     let remote = remote_command(cwd.as_deref(), command);
     let code = ssh.run_interactive(&remote, tty)?;
+    timing::mark(if code == 0 {
+        "ssh command ok"
+    } else {
+        "ssh command failed"
+    });
     // The command failed and this host can't show windows: if it was a GUI app,
     // say why it did not open.
     if code != 0
@@ -962,7 +1160,7 @@ fn await_ssh(ssh: &Ssh, vm: &Vm, limit: u64) -> Result<()> {
                 vm.console_log().display()
             );
         }
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(250));
     }
     Ok(())
 }
@@ -1102,10 +1300,74 @@ mod tests {
             sha: "0".repeat(64),
             size: size as u64,
             pulled_at: 1,
+            kernel: None,
         };
         std::fs::write(dir.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
         std::fs::write(dir.join("disk.qcow2"), vec![0u8; size]).unwrap();
         dir
+    }
+
+    /// A VM that was built on a pulled image with a kernel (`aarch64`, as the
+    /// fake images are): the image and its VM, both on disk.
+    fn direct_vm(paths: &Paths) -> (PathBuf, PathBuf) {
+        let image = fake_image(paths, "agenticlinux", "desktop", 100);
+        std::fs::write(image.join("vmlinuz"), vec![0u8; 10]).unwrap();
+        let mut meta: crate::image::ImageMeta =
+            serde_json::from_slice(&std::fs::read(image.join("meta.json")).unwrap()).unwrap();
+        meta.kernel = Some(crate::image::KernelMeta {
+            file_name: "k".into(),
+            url: "u".into(),
+            sha: "0".repeat(64),
+            size: 10,
+        });
+        std::fs::write(image.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        let dir = paths.vm_dir("agenticlinux");
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = VmState {
+            version: "desktop".into(),
+            direct_boot: true,
+            ..crate::testutil::vm_state("agenticlinux")
+        };
+        std::fs::write(dir.join("vm.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+        std::fs::write(dir.join("disk.qcow2"), vec![0u8; 7]).unwrap();
+        (image, dir)
+    }
+
+    #[test]
+    fn rmi_of_an_image_under_a_vm_refuses_and_keeps_everything() {
+        let (paths, root) = scratch("rmi-busy");
+        let (image, vm) = direct_vm(&paths);
+        let err = remove_image(&paths, &rref("agenticlinux:desktop"), Arch::Aarch64)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("base of the VM 'agenticlinux'"), "{err}");
+        assert!(err.contains("vmmbox rm agenticlinux"), "{err}");
+        assert!(image.join("disk.qcow2").is_file() && image.join("vmlinuz").is_file());
+        assert!(vm.join("vm.json").is_file());
+
+        // Removing the VM never touches the image; then the image can go.
+        remove_vm(&paths, &rref("agenticlinux"), false).unwrap();
+        assert!(!vm.exists());
+        assert!(image.join("disk.qcow2").is_file() && image.join("vmlinuz").is_file());
+        let meta = dir_size_of_meta(&image);
+        let freed = remove_image(&paths, &rref("agenticlinux:desktop"), Arch::Aarch64).unwrap();
+        assert_eq!(freed, 100 + 10 + meta);
+        assert!(!image.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// What is left of an image directory besides its disk and kernel.
+    fn dir_size_of_meta(image: &std::path::Path) -> u64 {
+        std::fs::metadata(image.join("meta.json")).unwrap().len()
+    }
+
+    #[test]
+    fn a_copied_disk_does_not_hold_its_image() {
+        let (paths, root) = scratch("rmi-copy");
+        fake_image(&paths, "ubuntu", "26.04", 10);
+        fake_vm(&paths, "ubuntu", "26.04", 10, None);
+        assert!(remove_image(&paths, &rref("ubuntu:26.04"), Arch::Aarch64).is_ok());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A stopped VM loaded back from disk, whose SSH port nothing listens on.

@@ -76,6 +76,21 @@ pub fn generate_keypair(dir: &Path) -> Result<String> {
     Ok(public.trim().to_string())
 }
 
+/// Whether something on the forwarded `port` answers with an SSH banner right
+/// now. QEMU itself listens on the host side from the moment it starts, so a
+/// connection that succeeds proves nothing: the banner comes from the guest's
+/// sshd. Costs one short-lived connection; no process is started.
+pub fn banner_ready(port: u16) -> bool {
+    use std::net::{SocketAddr, TcpStream};
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut conn) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
+        return false;
+    };
+    let _ = conn.set_read_timeout(Some(Duration::from_millis(40)));
+    let mut magic = [0u8; 4];
+    conn.read_exact(&mut magic).is_ok() && &magic == b"SSH-"
+}
+
 pub struct Ssh {
     ssh: PathBuf,
     key: PathBuf,
@@ -119,6 +134,16 @@ impl Ssh {
                 "PreferredAuthentications=publickey",
                 "-o",
                 "PasswordAuthentication=no",
+                // Nothing to look up for a port forwarded to localhost: these
+                // only add round trips and failed attempts to the handshake.
+                "-o",
+                "GSSAPIAuthentication=no",
+                "-o",
+                "CheckHostIP=no",
+                "-o",
+                "VerifyHostKeyDNS=no",
+                "-o",
+                "ControlMaster=no",
                 "-o",
                 "StrictHostKeyChecking=accept-new",
                 "-o",
@@ -216,6 +241,9 @@ impl Ssh {
             .spawn()
             .context("running ssh")?;
         let deadline = Instant::now() + limit;
+        // A quick ssh must not cost a long poll interval on top: look often at
+        // first, then back off to 20 ms.
+        let mut pause = Duration::from_millis(1);
         let status = loop {
             if let Some(status) = child.try_wait().context("waiting for ssh")? {
                 break status;
@@ -225,7 +253,8 @@ impl Ssh {
                 let _ = child.wait();
                 bail!("timed out waiting for ssh");
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(20));
         };
         // ssh has exited, so all it wrote is in the pipe already.
         let mut said = String::new();
@@ -282,6 +311,61 @@ mod tests {
             user: "me".into(),
         };
         (ssh, dir)
+    }
+
+    #[test]
+    fn the_banner_is_what_says_the_server_is_up() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        // A listener that says nothing (QEMU before the guest's sshd is up).
+        let quiet = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = quiet.local_addr().unwrap().port();
+        assert!(!banner_ready(port));
+        // One that greets like sshd.
+        let sshd = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = sshd.local_addr().unwrap().port();
+        let t = std::thread::spawn(move || {
+            let (mut c, _) = sshd.accept().unwrap();
+            c.write_all(b"SSH-2.0-OpenSSH_9.9\r\n").unwrap();
+        });
+        assert!(banner_ready(port));
+        t.join().unwrap();
+        // Nothing listening at all.
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        assert!(!banner_ready(port));
+    }
+
+    #[test]
+    fn the_handshake_options_skip_lookups() {
+        let ssh = Ssh {
+            ssh: PathBuf::from("ssh"),
+            key: PathBuf::from("/k/key"),
+            known_hosts: PathBuf::from("/k/known_hosts"),
+            port: 2222,
+            user: "me".into(),
+        };
+        let args: Vec<String> = ssh
+            .args()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for o in [
+            "GSSAPIAuthentication=no",
+            "PreferredAuthentications=publickey",
+            "CheckHostIP=no",
+            "ControlMaster=no",
+        ] {
+            assert!(args.iter().any(|a| a == o), "{o} in {args:?}");
+        }
+        // The ciphers and key exchange are the defaults.
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.starts_with("Ciphers") || a.starts_with("KexAlgorithms"))
+        );
     }
 
     #[test]

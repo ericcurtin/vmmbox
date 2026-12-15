@@ -85,6 +85,8 @@ pub struct Qemu {
     /// Put on `PATH` for QEMU and qemu-img only: the bundle's `bin/` on Windows, for its DLLs.
     path_dir: Option<PathBuf>,
     devices: std::cell::OnceCell<String>,
+    /// Where answers to `-device help` and the like are kept (see capcache.rs).
+    cache: Option<PathBuf>,
 }
 
 /// Where [`Qemu::locate`] looks for QEMU.
@@ -272,6 +274,7 @@ impl Qemu {
             img,
             path_dir,
             devices: std::cell::OnceCell::new(),
+            cache: None,
         }
     }
 
@@ -332,20 +335,30 @@ impl Qemu {
             })?,
         };
         let path_dir = path_dir_for(platform.os, &system, &own_bin);
-        Ok(Self::new(system, img, path_dir))
+        let mut qemu = Self::new(system, img, path_dir);
+        qemu.cache = Some(paths.root().join("capabilities.json"));
+        Ok(qemu)
     }
 
     fn run_help(&self, args: &[&str]) -> String {
-        self.command(&self.system)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .map(|o| {
-                let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
-                s.push_str(&String::from_utf8_lossy(&o.stderr));
-                s
-            })
-            .unwrap_or_default()
+        let ask = || {
+            self.command(&self.system)
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .map(|o| {
+                    let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
+                    s.push_str(&String::from_utf8_lossy(&o.stderr));
+                    s
+                })
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        };
+        match &self.cache {
+            Some(cache) => crate::capcache::lookup(cache, &self.system, &args.join(" "), ask),
+            None => ask(),
+        }
+        .unwrap_or_default()
     }
 
     /// Ensure this QEMU build can use the host's hardware accelerator.
@@ -374,6 +387,14 @@ impl Qemu {
             .get_or_init(|| self.run_help(&["-device", "help"]))
             .lines()
             .any(|l| l.starts_with(&format!("name \"{name}\"")))
+    }
+
+    /// Whether the q35 machine of this QEMU can leave its SATA controller out
+    /// (`-machine q35,sata=off`; QEMU 9.1 and newer).
+    pub fn q35_can_drop_sata(&self) -> bool {
+        self.run_help(&["-machine", "q35,help"])
+            .lines()
+            .any(|l| l.trim_start().starts_with("sata="))
     }
 
     /// Whether this build can attach a virtio-fs device (vhost-user and a shareable RAM backend).
@@ -497,6 +518,26 @@ impl Qemu {
         bail!(
             "UEFI firmware for aarch64 guests (edk2-aarch64-code.fd) was not found; is QEMU fully installed?"
         )
+    }
+
+    /// Make `disk`, a qcow2 file of `bytes` virtual size that holds only what
+    /// the guest writes, on top of `backing` (a qcow2 image, read-only). A
+    /// relative `backing` is relative to the directory of `disk`.
+    pub fn create_overlay(&self, backing: &str, disk: &Path, bytes: u64) -> Result<()> {
+        let out = self
+            .command(&self.img)
+            .args(["create", "-q", "-f", "qcow2", "-b", backing, "-F", "qcow2"])
+            .arg(disk)
+            .arg(bytes.to_string())
+            .output()
+            .context("running qemu-img")?;
+        if !out.status.success() {
+            bail!(
+                "qemu-img create failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
     }
 
     /// Grow a qcow2 image's virtual size. The file itself stays small: qcow2
@@ -623,9 +664,13 @@ pub struct Launch<'a> {
     pub cpus: u32,
     pub memory_mib: u64,
     pub disk: &'a Path,
-    pub seed: &'a Path,
-    /// (code, vars) pflash images; required for aarch64 guests.
+    /// The cloud-init seed disk; none for a direct kernel boot.
+    pub seed: Option<&'a Path>,
+    /// (code, vars) pflash images; required for aarch64 guests that boot from
+    /// their disk, never used with a kernel of our own.
     pub efi: Option<(&'a Path, &'a Path)>,
+    /// Boot a kernel file directly instead of the disk's bootloader.
+    pub direct: Option<DirectBoot<'a>>,
     pub ssh_port: u16,
     /// Socket of the virtio-fs server that shares the host home, if it is shared.
     /// The server must already be listening on it.
@@ -636,6 +681,20 @@ pub struct Launch<'a> {
     pub gpu: Option<&'a Gpu>,
     /// Only used for x86_64 guests under WHPX.
     pub whpx_profile: WhpxProfile,
+}
+
+/// A kernel QEMU loads itself: no firmware menu, bootloader or initrd.
+pub struct DirectBoot<'a> {
+    pub kernel: &'a Path,
+    /// What `-append` gets.
+    pub cmdline: &'a str,
+    /// Base64 of the setup credential, for an `-smbios` OEM string; none where
+    /// it travels on `cmdline` instead (see direct.rs).
+    pub smbios_credential: Option<&'a str>,
+    /// Leave the q35 machine's SATA controller out (this QEMU has the switch):
+    /// the guest kernel otherwise waits on six empty ports before it mounts its
+    /// root, about 0.3 s. x86_64 only.
+    pub no_sata: bool,
 }
 
 #[derive(Default)]
@@ -676,14 +735,14 @@ pub fn build_args(l: &Launch) -> Result<Vec<String>> {
     };
     // The virtio-fs server maps guest RAM, so it must be a shareable object.
     let shared_ram = l.share.is_some();
-    a.kv(
-        "-machine",
-        if shared_ram {
-            format!("{machine},memory-backend=mem0")
-        } else {
-            machine.to_string()
-        },
-    );
+    let mut machine = machine.to_string();
+    if l.platform.arch == Arch::X86_64 && l.direct.as_ref().is_some_and(|d| d.no_sata) {
+        machine.push_str(",sata=off");
+    }
+    if shared_ram {
+        machine.push_str(",memory-backend=mem0");
+    }
+    a.kv("-machine", machine);
     a.kv("-accel", accel.to_string());
     a.kv("-cpu", cpu.to_string());
     a.kv("-smp", l.cpus.to_string());
@@ -700,7 +759,15 @@ pub fn build_args(l: &Launch) -> Result<Vec<String>> {
         None => a.kv("-display", "none".into()),
     }
 
-    if let Some((code, vars)) = l.efi {
+    if let Some(direct) = &l.direct {
+        a.kv("-kernel", path(direct.kernel));
+        a.kv("-append", direct.cmdline.to_string());
+        if let Some(credential) = direct.smbios_credential {
+            a.kv("-smbios", crate::direct::smbios_value(credential));
+        }
+    }
+
+    if let (Some((code, vars)), None) = (l.efi, &l.direct) {
         a.kv(
             "-drive",
             format!(
@@ -721,15 +788,28 @@ pub fn build_args(l: &Launch) -> Result<Vec<String>> {
             path(l.disk)
         ),
     );
-    a.kv("-device", "virtio-blk-pci,drive=disk0,bootindex=0".into());
+    // With a kernel loaded by QEMU itself there is nothing to order.
+    // Direct boot, x86_64: one queue (the default is one per vCPU, and the guest
+    // sets up an interrupt for each) saves about 40 ms of boot.
     a.kv(
-        "-drive",
-        format!(
-            "file={},if=none,id=seed0,format=raw,readonly=on",
-            path(l.seed)
-        ),
+        "-device",
+        match (&l.direct, l.platform.arch) {
+            (Some(_), Arch::X86_64) => "virtio-blk-pci,drive=disk0,num-queues=1",
+            (Some(_), _) => "virtio-blk-pci,drive=disk0",
+            (None, _) => "virtio-blk-pci,drive=disk0,bootindex=0",
+        }
+        .into(),
     );
-    a.kv("-device", "virtio-blk-pci,drive=seed0".into());
+    if let Some(seed) = l.seed {
+        a.kv(
+            "-drive",
+            format!(
+                "file={},if=none,id=seed0,format=raw,readonly=on",
+                path(seed)
+            ),
+        );
+        a.kv("-device", "virtio-blk-pci,drive=seed0".into());
+    }
 
     a.kv(
         "-netdev",
@@ -820,7 +900,8 @@ mod tests {
             cpus: 10,
             memory_mib: 32768,
             disk: Path::new("/data/vms/ubuntu/disk.qcow2"),
-            seed: Path::new("/data/vms/ubuntu/seed.img"),
+            seed: Some(Path::new("/data/vms/ubuntu/seed.img")),
+            direct: None,
             efi: Some((
                 Path::new("/fw/code.fd"),
                 Path::new("/data/vms/ubuntu/efi-vars.fd"),
@@ -888,6 +969,229 @@ mod tests {
         assert!(has_pair(&args, "-machine", "q35"));
         assert!(has_pair(&args, "-accel", "kvm"));
         assert!(!args.iter().any(|a| a.contains("pflash")));
+    }
+
+    /// A direct boot of `/data/vms/ubuntu/vmlinuz`, as `commands::boot` makes it.
+    #[cfg(unix)]
+    fn direct_launch<'a>(
+        platform: Platform,
+        endpoint: &'a Endpoint,
+        share: Option<&'a Path>,
+        smbios: Option<&'a str>,
+    ) -> Launch<'a> {
+        let mut l = launch(platform, endpoint, share);
+        l.seed = None;
+        l.efi = None;
+        l.direct = Some(DirectBoot {
+            kernel: Path::new("/data/images/vmlinuz"),
+            cmdline: "root=/dev/vda console=ttyS0 systemd.hostname=ubuntu",
+            smbios_credential: smbios,
+            no_sata: true,
+        });
+        l
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_x86_direct_boot_args() {
+        let ep = Endpoint::Unix("/tmp/s.sock".into());
+        let platform = Platform {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let share = Path::new("/run/user/1000/vmmbox/ubuntu.vfs.sock");
+        let l = direct_launch(platform, &ep, Some(share), Some("QUJD"));
+        assert_eq!(
+            build_args(&l).unwrap(),
+            strs(&[
+                "-name",
+                "vmmbox-ubuntu",
+                "-machine",
+                "q35,sata=off,memory-backend=mem0",
+                "-accel",
+                "kvm",
+                "-cpu",
+                "host",
+                "-smp",
+                "10",
+                "-m",
+                "32768",
+                "-nodefaults",
+                "-display",
+                "none",
+                "-kernel",
+                "/data/images/vmlinuz",
+                "-append",
+                "root=/dev/vda console=ttyS0 systemd.hostname=ubuntu",
+                "-smbios",
+                "type=11,value=io.systemd.credential.binary:vmmbox.setup=QUJD",
+                "-drive",
+                "file=/data/vms/ubuntu/disk.qcow2,if=none,id=disk0,format=qcow2,discard=unmap",
+                "-device",
+                "virtio-blk-pci,drive=disk0,num-queues=1",
+                "-netdev",
+                "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22",
+                "-device",
+                "virtio-net-pci,netdev=net0",
+                "-device",
+                "virtio-rng-pci",
+                "-object",
+                "memory-backend-memfd,id=mem0,size=32768M,share=on",
+                "-chardev",
+                "socket,id=vfs,path=/run/user/1000/vmmbox/ubuntu.vfs.sock",
+                "-device",
+                "vhost-user-fs-pci,chardev=vfs,tag=vmmhome",
+                "-chardev",
+                "file,id=console,path=/data/vms/ubuntu/console.log",
+                "-serial",
+                "chardev:console",
+                "-chardev",
+                "socket,id=qmp,path=/tmp/s.sock,server=on,wait=off",
+                "-qmp",
+                "chardev:qmp",
+            ])
+        );
+        // Without the machine's switch the SATA controller stays.
+        let mut l = direct_launch(platform, &ep, None, Some("QUJD"));
+        l.direct.as_mut().unwrap().no_sata = false;
+        assert!(has_pair(&build_args(&l).unwrap(), "-machine", "q35"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_arm_direct_boot_args() {
+        let ep = Endpoint::Unix("/tmp/vmmbox-501/ubuntu.sock".into());
+        let platform = Platform {
+            os: Os::Mac,
+            arch: Arch::Aarch64,
+        };
+        let l = direct_launch(platform, &ep, None, None);
+        assert_eq!(
+            build_args(&l).unwrap(),
+            strs(&[
+                "-name",
+                "vmmbox-ubuntu",
+                "-machine",
+                "virt",
+                "-accel",
+                "hvf",
+                "-cpu",
+                "host",
+                "-smp",
+                "10",
+                "-m",
+                "32768",
+                "-nodefaults",
+                "-display",
+                "none",
+                "-kernel",
+                "/data/images/vmlinuz",
+                "-append",
+                "root=/dev/vda console=ttyS0 systemd.hostname=ubuntu",
+                "-drive",
+                "file=/data/vms/ubuntu/disk.qcow2,if=none,id=disk0,format=qcow2,discard=unmap",
+                "-device",
+                "virtio-blk-pci,drive=disk0",
+                "-netdev",
+                "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22",
+                "-device",
+                "virtio-net-pci,netdev=net0",
+                "-device",
+                "virtio-rng-pci",
+                "-chardev",
+                "file,id=console,path=/data/vms/ubuntu/console.log",
+                "-serial",
+                "chardev:console",
+                "-chardev",
+                "socket,id=qmp,path=/tmp/vmmbox-501/ubuntu.sock,server=on,wait=off",
+                "-qmp",
+                "chardev:qmp",
+            ])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_arm_direct_boot_has_no_firmware_and_no_smbios() {
+        let ep = Endpoint::Unix("/tmp/s.sock".into());
+        let platform = Platform {
+            os: Os::Linux,
+            arch: Arch::Aarch64,
+        };
+        let share = Path::new("/tmp/s.vfs.sock");
+        let args = build_args(&direct_launch(platform, &ep, Some(share), None)).unwrap();
+        assert!(has_pair(&args, "-machine", "virt,memory-backend=mem0"));
+        assert!(has_pair(&args, "-accel", "kvm"));
+        assert!(has_pair(&args, "-kernel", "/data/images/vmlinuz"));
+        assert!(!args.iter().any(|a| a.contains("pflash")));
+        assert!(!args.iter().any(|a| a == "-smbios" || a == "-initrd"));
+        // The x86-only switches stay off `virt`.
+        assert!(has_pair(&args, "-device", "virtio-blk-pci,drive=disk0"));
+        // And a Windows arm64 host (WHPX) differs only in the accelerator.
+        let win = Platform {
+            os: Os::Windows,
+            arch: Arch::Aarch64,
+        };
+        let w = build_args(&direct_launch(win, &Endpoint::Unavailable, None, None)).unwrap();
+        assert!(has_pair(&w, "-machine", "virt"));
+        assert!(has_pair(&w, "-accel", "whpx"));
+        assert!(has_pair(&w, "-kernel", "/data/images/vmlinuz"));
+        assert!(!w.iter().any(|a| a.contains("pflash") || a == "-qmp"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_x86_direct_boot_args() {
+        for (profile, accel, cpu) in [
+            (WhpxProfile::Legacy, "whpx,kernel-irqchip=off", "max"),
+            (WhpxProfile::Compat, "whpx", "Haswell"),
+        ] {
+            let mut l = direct_launch(WINDOWS_X86, &Endpoint::Unavailable, None, Some("QUJD"));
+            l.whpx_profile = profile;
+            let args = build_args(&l).unwrap();
+            assert!(has_pair(&args, "-machine", "q35,sata=off"));
+            assert!(has_pair(&args, "-accel", accel));
+            assert!(has_pair(&args, "-cpu", cpu));
+            assert!(has_pair(&args, "-kernel", "/data/images/vmlinuz"));
+            assert!(has_pair(
+                &args,
+                "-smbios",
+                "type=11,value=io.systemd.credential.binary:vmmbox.setup=QUJD"
+            ));
+            assert!(has_pair(
+                &args,
+                "-device",
+                "virtio-blk-pci,drive=disk0,num-queues=1"
+            ));
+            // No seed disk, no firmware drive, no control channel on Windows.
+            assert_eq!(args.iter().filter(|a| *a == "-drive").count(), 1);
+            assert!(!args.iter().any(|a| a == "-qmp" || a == "-initrd"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_boot_from_the_disk_keeps_its_seed_and_bootindex() {
+        let ep = Endpoint::Unix("/tmp/s.sock".into());
+        let platform = Platform {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let mut l = launch(platform, &ep, None);
+        l.efi = None;
+        let args = build_args(&l).unwrap();
+        assert!(has_pair(
+            &args,
+            "-device",
+            "virtio-blk-pci,drive=disk0,bootindex=0"
+        ));
+        assert!(has_pair(&args, "-device", "virtio-blk-pci,drive=seed0"));
+        assert!(!args.iter().any(|a| a == "-kernel" || a == "-append"));
+        assert!(has_pair(&args, "-machine", "q35"));
     }
 
     #[cfg(unix)]

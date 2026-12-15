@@ -26,6 +26,8 @@ pub fn vm_state(name: &str) -> VmState {
         fsd_pid: None,
         booted_before: true,
         whpx_profile: None,
+        direct_boot: false,
+        full_name: String::new(),
         pid: None,
         ssh_port: 2222,
         started_at: None,
