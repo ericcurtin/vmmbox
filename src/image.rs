@@ -156,9 +156,7 @@ impl<'a> Images<'a> {
 
         // A VM made from this image reads its disk from the image: replacing
         // the file under it would corrupt the VM.
-        if self.find(distro.name, version, arch).is_some()
-            && let Some(vm) = crate::vm::using_image(self.paths, distro.name, version, arch)?
-        {
+        if let Some(vm) = crate::vm::using_image(self.paths, distro.name, version, arch)? {
             bail!(
                 "{reference} is the base of the VM '{vm}', so it cannot be replaced by a newer \
                  one; remove the VM first with `vmmbox rm {vm}`"

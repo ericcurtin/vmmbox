@@ -164,7 +164,7 @@ impl Setup<'_> {
             s.push_str(&format!(
                 "mkdir -p \"$h\"\n\
                  mountpoint -q \"$h\" || mount -t virtiofs {HOME_TAG} \"$h\" || \
-                 echo \"vmmbox: failed to mount the host home at $h\" >&2\n"
+                 {{ echo \"vmmbox: failed to mount the host home at $h\" >&2; exit 1; }}\n"
             ));
         }
         s.push_str(&format!(
@@ -260,6 +260,10 @@ mod tests {
         let s = setup(&u, true, "/var/home/ecurtin").script();
         assert!(s.contains("groupadd -o -g \"$g\" \"$u\""), "{s}");
         assert!(s.contains("mount -t virtiofs vmmhome \"$h\""), "{s}");
+        assert!(
+            s.contains("failed to mount the host home at $h\" >&2; exit 1"),
+            "{s}"
+        );
         assert!(s.contains("/etc/ssh/vmmbox_authorized_keys"));
         assert!(s.contains("/etc/sudoers.d/vmmbox"));
         assert!(s.contains("NOPASSWD:ALL"));
@@ -347,12 +351,12 @@ mod tests {
         let root = dir.to_str().unwrap();
         let bin = dir.join("stubs");
         std::fs::create_dir_all(&bin).unwrap();
-        // getent says no (nothing exists yet), id says no until useradd ran.
+        // getent knows a group once groupadd made it, id a user once useradd ran.
         for (name, body) in [
-            ("getent", "exit 2"),
+            ("getent", "[ \"$1\" = group ] && [ -e \"$LOG.group.$2\" ]"),
             ("id", "[ -e \"$LOG.user\" ]"),
             ("useradd", "touch \"$LOG.user\""),
-            ("groupadd", ":"),
+            ("groupadd", "for a; do :; done; touch \"$LOG.group.$a\""),
             ("mount", ":"),
             ("mountpoint", "exit 1"),
             ("hostname", "echo \"$1\" > \"$LOG.hostname\""),
@@ -442,6 +446,7 @@ mod tests {
         let (ok, log2, err) = run_in_scratch(&script, &dir);
         assert!(ok, "{err}\n{log2}");
         assert!(!log2.contains("useradd"), "{log2}");
+        assert!(!log2.contains("groupadd"), "{log2}");
         assert!(!log2.contains("hostname agenticlinux"), "{log2}");
         assert!(log2.contains("\nb\n"), "hooks run every boot: {log2}");
         assert_eq!(

@@ -358,7 +358,10 @@ mod tests {
             "CheckHostIP=no",
             "ControlMaster=no",
         ] {
-            assert!(args.iter().any(|a| a == o), "{o} in {args:?}");
+            assert!(
+                args.windows(2).any(|w| w[0] == "-o" && w[1] == o),
+                "-o {o} in {args:?}"
+            );
         }
         // The ciphers and key exchange are the defaults.
         assert!(

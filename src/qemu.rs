@@ -346,12 +346,13 @@ impl Qemu {
                 .args(args)
                 .stdin(Stdio::null())
                 .output()
+                .ok()
+                .filter(|o| o.status.success())
                 .map(|o| {
                     let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
                     s.push_str(&String::from_utf8_lossy(&o.stderr));
                     s
                 })
-                .ok()
                 .filter(|s| !s.trim().is_empty())
         };
         match &self.cache {
@@ -882,6 +883,18 @@ pub fn spawn(qemu: &Qemu, args: &[String], dir: &Path, log: &Path) -> Result<Chi
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_help_probe_is_not_cached() {
+        let dir = crate::testutil::temp_dir("qemu-help");
+        let bin = crate::testutil::write_script(&dir, "qemu", "echo broken; exit 1");
+        let mut qemu = Qemu::new(bin, dir.join("qemu-img"), None);
+        qemu.cache = Some(dir.join("capabilities.json"));
+        assert_eq!(qemu.run_help(&["-accel", "help"]), "");
+        assert!(!dir.join("capabilities.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     const WINDOWS_X86: Platform = Platform {
         os: Os::Windows,
