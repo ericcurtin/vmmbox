@@ -344,6 +344,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Require QEMU bundle pins
+        run: |
+          if grep -q 'PINS: &\[(&str, &str)\] = &\[\];' src/qemu_pins.rs; then
+            echo "::error::src/qemu_pins.rs has no pins; publish the QEMU bundle and run packaging/qemu/pin.sh"
+            exit 1
+          fi
+
       - name: Determine version and tag
         id: version
         run: |
