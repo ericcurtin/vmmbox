@@ -9,7 +9,8 @@
 # repeats them on a clean machine with no build dependencies.
 #
 # Targets are those of build.sh. Each must have its accelerator built in (hvf,
-# kvm, whpx) plus tcg, even if this machine cannot use it.
+# kvm, whpx), even if this machine cannot use it. Linux builds have no TCG;
+# macOS and Windows builds keep it.
 #
 # SMOKE_MIN_MACOS and SMOKE_MIN_GLIBC override the floors in VERSION, to test the
 # checks on a machine newer than the floor.
@@ -48,13 +49,13 @@ x86_64-pc-windows-msvc) flavour=windows arch=x86_64 ;;
 esac
 case "$flavour" in
 macos) accels="hvf tcg" audio=coreaudio extra_devices=vhost-user-fs-pci ram_backend=memory-backend-shm ;;
-linux) accels="kvm tcg" audio=pa extra_devices=vhost-user-fs-pci ram_backend=memory-backend-memfd ;;
+linux) accels="kvm" audio=pa extra_devices=vhost-user-fs-pci ram_backend=memory-backend-memfd ;;
 windows) exe=.exe accels="whpx tcg" audio=dsound ;;
 esac
 case "$arch" in
 x86_64)
 	machine=q35
-	firmware="bios-256k.bin vgabios-stdvga.bin kvmvapic.bin linuxboot_dma.bin"
+	firmware="bios-256k.bin kvmvapic.bin linuxboot_dma.bin"
 	;;
 aarch64)
 	machine=virt
@@ -152,6 +153,9 @@ runtime_checks() {
 	done
 	ok "devices: ${extra_devices:+virtio-fs, }sound, blk, net, rng"
 
+	# Everything else that src/qemu.rs can ask for.
+	"$HERE/check-devices.sh" "$qemu" "$target" || die "the QEMU lacks something vmmbox asks for (see above)"
+
 	# virtio-fs shares guest RAM with the file server: memfd on Linux, POSIX shm on macOS.
 	if [ -n "$ram_backend" ]; then
 		out="$(q -object help)"
@@ -173,11 +177,29 @@ runtime_checks() {
 	ok "firmware and ROMs"
 
 	# QEMU must find its firmware relative to itself, not in the build prefix: start
-	# a paused machine with the firmware looked up by name.
+	# a paused machine with the firmware looked up by name. Builds with TCG start it
+	# there; the Linux builds have none, so x86_64 starts it on the test accelerator
+	# (no guest runs) and aarch64, whose machine needs a CPU, only where KVM works.
 	out="$(q -L help)"
 	grep -Eq 'share[/\\]qemu' <<<"$out" || die "QEMU does not search the bundle's share/qemu (-L help said: $out)"
-	local args=(-machine "$machine" -accel tcg -display none -nodefaults -S -monitor none -serial none)
-	if [ "$arch" = aarch64 ]; then args+=(-cpu max -bios edk2-aarch64-code.fd); fi
+	local args=(-machine "$machine" -display none -nodefaults -S -monitor none -serial none)
+	if [ "$arch" = aarch64 ]; then args+=(-bios edk2-aarch64-code.fd); fi
+	case "$accels" in
+	*tcg*)
+		args+=(-accel tcg)
+		if [ "$arch" = aarch64 ]; then args+=(-cpu max); fi
+		;;
+	*)
+		if [ "$arch" = x86_64 ]; then
+			args+=(-accel qtest)
+		elif [ -w /dev/kvm ]; then
+			args+=(-accel kvm -cpu host)
+		else
+			ok "no usable KVM here: not starting a $machine machine"
+			return 0
+		fi
+		;;
+	esac
 	start_paused "${args[@]}"
 	ok "starts a $machine machine and finds its firmware in the bundle"
 }
