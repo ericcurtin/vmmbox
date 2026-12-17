@@ -378,6 +378,11 @@ impl Ssh {
             std::thread::sleep(pause);
             pause = (pause * 2).min(Duration::from_millis(20));
         };
+        // A remote command's code comes back as ssh's own exit code, so a
+        // signal means something here killed ssh before it got an answer.
+        if let Some(sig) = local_signal(status) {
+            bail!("ssh was terminated by signal {sig}");
+        }
         // ssh has exited, so all it wrote is there already.
         let mut said = spool.rest();
         if let Some(mut stderr) = child.stderr.take() {
@@ -549,6 +554,20 @@ impl Drop for Spool {
             drop(self.reader.take());
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+/// The signal that ended `status`, if one did.
+fn local_signal(status: std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
     }
 }
 
@@ -778,6 +797,18 @@ mod tests {
         assert!(ssh.probe());
         assert!(ssh.probe_detail().is_ok());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_killed_ssh_is_an_error_but_a_remote_137_is_an_exit_code() {
+        let (ssh, dir) = fake("killed", "kill -9 $$");
+        let err = ssh.probe_command("true").unwrap_err();
+        assert!(err.contains("terminated by signal 9"), "{err}");
+        assert!(!ssh.probe());
+        let (ssh, dir2) = fake("remote-137", "exit 137");
+        assert_eq!(ssh.probe_command("true"), Ok(137));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
     }
 
     #[test]

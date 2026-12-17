@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImageMeta {
@@ -109,6 +110,7 @@ impl<'a> Images<'a> {
 
         let dir = self.dir(distro.name, version, arch);
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        remove_stale_staging(&dir);
         // Unique per pull, so a second pull never writes into an installed image.
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -272,6 +274,45 @@ fn verify_qcow2(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// How long a staging file can go without a write before no pull is using it.
+const STALE_STAGING: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Delete the staging files an interrupted pull left in `dir`. A pull that is
+/// still downloading keeps writing to its file, so only files untouched for
+/// `STALE_STAGING` go.
+fn remove_stale_staging(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("disk.qcow2.part")
+        {
+            continue;
+        }
+        let idle = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok());
+        if idle.is_some_and(|idle| idle > STALE_STAGING) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The virtual size in the qcow2 header of `path`, if it has a whole one.
+pub fn qcow2_virtual_size(path: &Path) -> Option<u64> {
+    let mut header = [0u8; 32];
+    std::fs::File::open(path)
+        .ok()?
+        .read_exact(&mut header)
+        .ok()?;
+    (&header[..4] == b"QFI\xfb").then(|| u64::from_be_bytes(header[24..32].try_into().unwrap()))
+}
+
 /// Whether `path` starts with the qcow2 magic.
 pub fn is_qcow2(path: &Path) -> bool {
     verify_qcow2(path).is_ok()
@@ -280,6 +321,45 @@ pub fn is_qcow2(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_idle_staging_files_are_removed() {
+        let dir = std::env::temp_dir().join(format!("vmmbox-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("disk.qcow2.part.1-2");
+        let fresh = dir.join("disk.qcow2.part.3-4");
+        let installed = dir.join("disk.qcow2");
+        for f in [&old, &fresh, &installed] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let long_ago = std::time::SystemTime::now() - STALE_STAGING - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        remove_stale_staging(&dir);
+        assert!(!old.exists());
+        assert!(fresh.exists());
+        assert!(installed.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn qcow2_virtual_size_is_read_from_the_header() {
+        let dir = std::env::temp_dir().join(format!("vmmbox-vsize-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut header = b"QFI\xfb".to_vec();
+        header.resize(24, 0);
+        header.extend_from_slice(&(5u64 << 30).to_be_bytes());
+        let img = dir.join("img");
+        std::fs::write(&img, &header).unwrap();
+        assert_eq!(qcow2_virtual_size(&img), Some(5 << 30));
+        std::fs::write(&img, b"QFI\xfb short").unwrap();
+        assert_eq!(qcow2_virtual_size(&img), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn qcow2_magic() {

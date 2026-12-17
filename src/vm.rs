@@ -19,7 +19,7 @@ use crate::resources;
 use crate::share::Transport;
 use crate::ssh;
 use crate::util::now_secs;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -191,6 +191,15 @@ fn make_disk(
     disk: &Path,
     bytes: u64,
 ) -> Result<bool> {
+    if let Some(virtual_size) = crate::image::qcow2_virtual_size(base_disk)
+        && virtual_size > bytes
+    {
+        bail!(
+            "the {} image needs a disk of {virtual_size} bytes, but the VM disk would be only \
+             {bytes}; free space on the volume that holds the VM store",
+            image.distro
+        );
+    }
     if crate::image::is_qcow2(base_disk) {
         match qemu.create_overlay(&overlay_backing(image), disk, bytes) {
             Ok(()) => return Ok(true),
@@ -517,6 +526,27 @@ mod tests {
             format!("resize -f qcow2 {} 1073741824", disk.display())
         );
         assert_eq!(std::fs::read(&disk).unwrap(), b"QFI\xfb rest");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_image_larger_than_the_disk_is_refused() {
+        let dir = crate::testutil::temp_dir("make-small");
+        let qemu = fake_qemu_img(&dir, false);
+        let base = dir.join("base.qcow2");
+        let mut header = b"QFI\xfb".to_vec();
+        header.resize(24, 0);
+        header.extend_from_slice(&(2u64 << 30).to_be_bytes());
+        std::fs::write(&base, header).unwrap();
+        let disk = dir.join("disk.qcow2");
+        let img = image("ubuntu", "24.04");
+        let err = make_disk(&qemu, &img, &base, &disk, 1 << 30).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("needs a disk of 2147483648"),
+            "{err:#}"
+        );
+        assert!(calls(&dir).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
