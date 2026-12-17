@@ -23,6 +23,7 @@ mod ssh;
 mod stop;
 #[cfg(test)]
 mod testutil;
+mod timing;
 mod tools;
 mod util;
 #[cfg(target_os = "macos")]
@@ -158,6 +159,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
 }
 
 fn main() -> ExitCode {
+    timing::init();
     match run(Cli::parse()) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {

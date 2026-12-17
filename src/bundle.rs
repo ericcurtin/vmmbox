@@ -348,10 +348,10 @@ pub fn ensure(paths: &Paths, plan: &Plan, http: impl FnOnce() -> Result<Http>) -
             if is_current(paths, target) {
                 return Ok(Outcome::UpToDate);
             }
-            eprintln!(
+            crate::http::note(&format!(
                 "Installing QEMU {VERSION} into {} (one time)...",
                 paths.bin().display()
-            );
+            ));
             install_from(
                 paths,
                 &http()?,

@@ -5,7 +5,7 @@ use crate::distro::Distro;
 use crate::host::Arch;
 use crate::http::Http;
 use crate::paths::Paths;
-use crate::util::{dir_size, format_bytes, now_secs};
+use crate::util::{dir_size, format_bytes, now_secs, open_lock_file};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -104,6 +104,9 @@ impl<'a> Images<'a> {
             return Ok(Pulled::UpToDate(local));
         }
 
+        // Fail before the download; checked again under the lock once it is done.
+        self.refuse_if_in_use(distro.name, version, arch, "replaced")?;
+
         let dir = self.dir(distro.name, version, arch);
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let part = dir.join("disk.qcow2.part");
@@ -118,6 +121,8 @@ impl<'a> Images<'a> {
                 );
             }
             verify_qcow2(&part)?;
+            let _lock = lock(self.paths)?;
+            self.refuse_if_in_use(distro.name, version, arch, "replaced")?;
             std::fs::rename(&part, dir.join("disk.qcow2"))
                 .context("installing downloaded image")?;
             let meta = ImageMeta {
@@ -144,14 +149,29 @@ impl<'a> Images<'a> {
         }
     }
 
+    /// A VM made from an image reads its disk from the image, so replacing or
+    /// removing the file under it would corrupt the VM.
+    fn refuse_if_in_use(&self, distro: &str, version: &str, arch: Arch, verb: &str) -> Result<()> {
+        if let Some(vm) = crate::vm::using_image(self.paths, distro, version, arch)? {
+            bail!(
+                "{distro}:{version} is the base of the VM '{vm}' and cannot be {verb} while \
+                 that VM exists; remove the VM first with `vmmbox rm {vm}`"
+            );
+        }
+        Ok(())
+    }
+
     /// Delete the pulled image and return the bytes freed, or `None` if there
-    /// is no such image. Virtual machines are unaffected: each has its own copy
-    /// of the disk.
+    /// is no such image. A VM whose disk is an overlay on the image (see
+    /// `vm.rs`) makes this refuse; one with its own copy of the disk is
+    /// unaffected.
     ///
     /// A partly downloaded image is removed too. Every directory on the way
     /// down from the store must be a real one, so that a symlink cannot lead
     /// the delete somewhere else.
     pub fn remove(&self, distro: &str, version: &str, arch: Arch) -> Result<Option<u64>> {
+        let _lock = lock(self.paths)?;
+        self.refuse_if_in_use(distro, version, arch, "removed")?;
         let mut dir = self.paths.images();
         for part in [distro, version, arch.as_str()] {
             dir.push(part);
@@ -185,17 +205,34 @@ impl<'a> Images<'a> {
         if let Some(meta) = self.find(distro.name, version, arch) {
             return Ok(meta);
         }
-        eprintln!(
+        crate::http::note(&format!(
             "Image {}:{version} not found locally, pulling it",
             distro.name
-        );
+        ));
         match self.pull(http, distro, version, arch)? {
             Pulled::Downloaded(m) | Pulled::UpToDate(m) => {
-                eprintln!("Pulled {} ({})", m.reference(), format_bytes(m.size));
+                crate::http::note(&format!(
+                    "Pulled {} ({})",
+                    m.reference(),
+                    format_bytes(m.size)
+                ));
                 Ok(m)
             }
         }
     }
+}
+
+/// Exclusive lock on the image store, held while an image is replaced or
+/// removed and while a VM is made from one, so that an image never changes
+/// under a VM being created. Released on drop or when the process dies.
+pub fn lock(paths: &Paths) -> Result<std::fs::File> {
+    std::fs::create_dir_all(paths.root())
+        .with_context(|| format!("creating {}", paths.root().display()))?;
+    let path = paths.root().join("images.lock");
+    let file = open_lock_file(&path)?;
+    file.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
+    Ok(file)
 }
 
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
@@ -231,6 +268,11 @@ fn verify_qcow2(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether `path` starts with the qcow2 magic.
+pub fn is_qcow2(path: &Path) -> bool {
+    verify_qcow2(path).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,5 +291,20 @@ mod tests {
         std::fs::write(&short, b"QF").unwrap();
         assert!(verify_qcow2(&short).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_store_lock_is_exclusive_until_dropped() {
+        let root = crate::testutil::temp_dir("store-lock");
+        let paths = Paths::with_root(root.clone());
+        let held = lock(&paths).unwrap();
+        let other = open_lock_file(&root.join("images.lock")).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        assert!(other.try_lock().is_ok());
+        let _ = std::fs::remove_dir_all(root);
     }
 }
