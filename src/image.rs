@@ -109,7 +109,11 @@ impl<'a> Images<'a> {
 
         let dir = self.dir(distro.name, version, arch);
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let part = dir.join("disk.qcow2.part");
+        // Unique per pull, so a second pull never writes into an installed image.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let part = dir.join(format!("disk.qcow2.part.{}-{nanos}", std::process::id()));
 
         let result = (|| -> Result<ImageMeta> {
             let dl = http.download(&source.url, &part, source.checksum_algo, &reference)?;

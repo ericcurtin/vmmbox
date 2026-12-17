@@ -8,7 +8,7 @@ use crate::vm::Vm;
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{IsTerminal, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -394,14 +394,14 @@ impl Ssh {
             c.arg("-t");
         }
         c.arg(self.target()).arg(remote);
-        // On Windows a client writing to a pipe never exits, so what is not a
-        // terminal or a file is relayed through a file.
+        // On Windows a client writing to a pipe never exits, so a pipe is
+        // relayed through a file. Terminals, files and NUL are inherited.
         let relay = cfg!(windows) && !tty;
         self.run_relayed(
             c,
-            (relay && !std::io::stdout().is_terminal())
+            (relay && is_pipe(&std::io::stdout()))
                 .then(|| Box::new(std::io::stdout()) as Box<dyn Write>),
-            (relay && !std::io::stderr().is_terminal())
+            (relay && is_pipe(&std::io::stderr()))
                 .then(|| Box::new(std::io::stderr()) as Box<dyn Write>),
         )
     }
@@ -425,11 +425,10 @@ impl Ssh {
         let mut child = c.spawn().context("running ssh")?;
         let mut pause = Duration::from_millis(1);
         let status = loop {
-            if let Some(w) = out.as_mut() {
-                out_spool.relay(w);
-            }
-            if let Some(w) = err.as_mut() {
-                err_spool.relay(w);
+            if let Err(e) = relay_both(&mut out_spool, &mut out, &mut err_spool, &mut err) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e).context("relaying ssh output");
             }
             if let Some(status) = child.try_wait().context("waiting for ssh")? {
                 break status;
@@ -437,12 +436,8 @@ impl Ssh {
             std::thread::sleep(pause);
             pause = (pause * 2).min(Duration::from_millis(20));
         };
-        if let Some(w) = out.as_mut() {
-            out_spool.relay(w);
-        }
-        if let Some(w) = err.as_mut() {
-            err_spool.relay(w);
-        }
+        relay_both(&mut out_spool, &mut out, &mut err_spool, &mut err)
+            .context("relaying ssh output")?;
         Ok(exit_code(status))
     }
 
@@ -452,6 +447,33 @@ impl Ssh {
             .parent()
             .map_or_else(std::env::temp_dir, Path::to_path_buf)
     }
+}
+
+#[cfg(windows)]
+fn is_pipe(h: &impl std::os::windows::io::AsRawHandle) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+    // SAFETY: the handle is valid for the borrow.
+    unsafe { GetFileType(h.as_raw_handle()) == FILE_TYPE_PIPE }
+}
+
+#[cfg(not(windows))]
+fn is_pipe<T>(_: &T) -> bool {
+    false
+}
+
+fn relay_both(
+    out_spool: &mut Spool,
+    out: &mut Option<Box<dyn Write>>,
+    err_spool: &mut Spool,
+    err: &mut Option<Box<dyn Write>>,
+) -> std::io::Result<()> {
+    if let Some(w) = out.as_mut() {
+        out_spool.relay(w)?;
+    }
+    if let Some(w) = err.as_mut() {
+        err_spool.relay(w)?;
+    }
+    Ok(())
 }
 
 /// A file that stands in for a pipe to the client's output.
@@ -498,15 +520,17 @@ impl Spool {
     }
 
     /// Copies what has been written since the last call to `to`.
-    fn relay(&mut self, to: &mut Box<dyn Write>) {
+    fn relay(&mut self, to: &mut Box<dyn Write>) -> std::io::Result<()> {
         let Some(r) = self.reader.as_mut() else {
-            return;
+            return Ok(());
         };
         let mut buf = Vec::new();
-        if r.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-            let _ = to.write_all(&buf);
-            let _ = to.flush();
+        r.read_to_end(&mut buf)?;
+        if !buf.is_empty() {
+            to.write_all(&buf)?;
+            to.flush()?;
         }
+        Ok(())
     }
 
     /// Everything not yet taken, as text.
