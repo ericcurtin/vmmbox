@@ -11,6 +11,10 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
@@ -404,23 +408,16 @@ impl Ssh {
         let relay = cfg!(windows) && !tty;
         self.run_relayed(
             c,
-            (relay && is_pipe(&std::io::stdout()))
-                .then(|| Box::new(std::io::stdout()) as Box<dyn Write>),
-            (relay && is_pipe(&std::io::stderr()))
-                .then(|| Box::new(std::io::stderr()) as Box<dyn Write>),
+            (relay && is_pipe(&std::io::stdout())).then(|| Box::new(std::io::stdout()) as Dest),
+            (relay && is_pipe(&std::io::stderr())).then(|| Box::new(std::io::stderr()) as Dest),
         )
     }
 
     /// Runs `c`, handing its stdout and stderr to `out` and `err` through files as
     /// they are written; a stream with no writer is left to `c`'s own.
-    fn run_relayed(
-        &self,
-        mut c: Command,
-        mut out: Option<Box<dyn Write>>,
-        mut err: Option<Box<dyn Write>>,
-    ) -> Result<i32> {
-        let mut out_spool = Spool::new(&self.dir(), "out", out.is_some())?;
-        let mut err_spool = Spool::new(&self.dir(), "err", err.is_some())?;
+    fn run_relayed(&self, mut c: Command, out: Option<Dest>, err: Option<Dest>) -> Result<i32> {
+        let mut out_spool = Spool::new(&self.dir(), "out", out.is_some())?.with_pump(out);
+        let mut err_spool = Spool::new(&self.dir(), "err", err.is_some())?.with_pump(err);
         if out_spool.active() {
             c.stdout(out_spool.stdio());
         }
@@ -430,7 +427,7 @@ impl Ssh {
         let mut child = c.spawn().context("running ssh")?;
         let mut pause = Duration::from_millis(1);
         let status = loop {
-            if let Err(e) = relay_both(&mut out_spool, &mut out, &mut err_spool, &mut err) {
+            if let Err(e) = relay_both(&mut out_spool, &mut err_spool) {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(e).context("relaying ssh output");
@@ -441,8 +438,11 @@ impl Ssh {
             std::thread::sleep(pause);
             pause = (pause * 2).min(Duration::from_millis(20));
         };
-        relay_both(&mut out_spool, &mut out, &mut err_spool, &mut err)
-            .context("relaying ssh output")?;
+        while !relay_both(&mut out_spool, &mut err_spool).context("relaying ssh output")? {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        out_spool.finish().context("relaying ssh output")?;
+        err_spool.finish().context("relaying ssh output")?;
         Ok(exit_code(status))
     }
 
@@ -466,19 +466,66 @@ fn is_pipe<T>(_: &T) -> bool {
     false
 }
 
-fn relay_both(
-    out_spool: &mut Spool,
-    out: &mut Option<Box<dyn Write>>,
-    err_spool: &mut Spool,
-    err: &mut Option<Box<dyn Write>>,
-) -> std::io::Result<()> {
-    if let Some(w) = out.as_mut() {
-        out_spool.relay(w)?;
+/// Relays both streams; true once neither has anything left to take.
+fn relay_both(out: &mut Spool, err: &mut Spool) -> std::io::Result<bool> {
+    let out_drained = out.relay()?;
+    let err_drained = err.relay()?;
+    Ok(out_drained && err_drained)
+}
+
+type Dest = Box<dyn Write + Send>;
+
+/// Writes relayed output on its own thread, so a reader that stalls cannot
+/// stop the spool from being watched.
+struct Pump {
+    tx: Option<mpsc::Sender<Vec<u8>>>,
+    done: Arc<AtomicU64>,
+    thread: Option<JoinHandle<std::io::Result<()>>>,
+}
+
+impl Pump {
+    fn new(mut to: Dest) -> Self {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let done = Arc::new(AtomicU64::new(0));
+        let count = done.clone();
+        let thread = std::thread::spawn(move || {
+            for chunk in rx {
+                to.write_all(&chunk)?;
+                to.flush()?;
+                count.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+        Self {
+            tx: Some(tx),
+            done,
+            thread: Some(thread),
+        }
     }
-    if let Some(w) = err.as_mut() {
-        err_spool.relay(w)?;
+
+    /// Bytes the destination has taken.
+    fn done(&self) -> u64 {
+        self.done.load(Ordering::Relaxed)
     }
-    Ok(())
+
+    fn send(&mut self, chunk: Vec<u8>) -> std::io::Result<()> {
+        if self.tx.as_ref().is_some_and(|tx| tx.send(chunk).is_ok()) {
+            return Ok(());
+        }
+        Err(self
+            .finish()
+            .err()
+            .unwrap_or_else(|| std::io::ErrorKind::BrokenPipe.into()))
+    }
+
+    /// Waits for everything sent to be written.
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.tx = None;
+        self.thread.take().map_or(Ok(()), |t| {
+            t.join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("output writer panicked")))
+        })
+    }
 }
 
 /// A file that stands in for a pipe to the client's output.
@@ -495,12 +542,19 @@ struct Spool {
     reader: Option<File>,
     /// Our handle on the file the client writes, to free what has been relayed.
     trim: Option<File>,
-    relayed: u64,
+    pump: Option<Pump>,
+    /// Whether the volume can give space back; if not, the file only grows.
+    sparse: bool,
+    sent: u64,
     freed: u64,
 }
 
-/// How much relayed output is kept on disk before the space is given back.
+/// How much output may wait for its reader, and how much relayed output is
+/// kept on disk before the space is given back.
 const SPOOL_KEEP: u64 = 1 << 20;
+
+/// The most disk the spool may hold; past it the command is stopped.
+const SPOOL_MAX: u64 = 256 << 20;
 
 impl Spool {
     fn new(dir: &Path, tag: &str, active: bool) -> Result<Self> {
@@ -508,10 +562,12 @@ impl Spool {
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = dir.join(format!("ssh-{}-{n}-{tag}.tmp", std::process::id()));
         let (mut writer, mut reader, mut trim) = (None, None, None);
+        let mut sparse = false;
         if active {
             let file =
                 File::create(&path).with_context(|| format!("creating {}", path.display()))?;
-            mark_sparse(&file).with_context(|| format!("preparing {}", path.display()))?;
+            // exFAT and FAT32 have no sparse files; they must still work.
+            sparse = mark_sparse(&file).is_ok();
             trim = Some(file.try_clone().context("duplicating the spool handle")?);
             writer = Some(file);
             reader =
@@ -523,9 +579,17 @@ impl Spool {
             writer,
             reader,
             trim,
-            relayed: 0,
+            pump: None,
+            sparse,
+            sent: 0,
             freed: 0,
         })
+    }
+
+    /// Relays what the client writes to `to`, if there is one.
+    fn with_pump(mut self, to: Option<Dest>) -> Self {
+        self.pump = to.map(Pump::new);
+        self
     }
 
     fn active(&self) -> bool {
@@ -537,28 +601,42 @@ impl Spool {
         self.writer.take().map_or_else(Stdio::piped, Stdio::from)
     }
 
-    /// Copies what has been written since the last call to `to`.
-    fn relay(&mut self, to: &mut Box<dyn Write>) -> std::io::Result<()> {
-        let Some(r) = self.reader.as_mut() else {
-            return Ok(());
+    /// Hands on what has been written since the last call, as far as the
+    /// reader keeps up. True once the file has been read to its end.
+    fn relay(&mut self) -> std::io::Result<bool> {
+        let (Some(r), Some(pump)) = (self.reader.as_mut(), self.pump.as_mut()) else {
+            return Ok(true);
         };
         let mut buf = [0; 64 * 1024];
-        loop {
+        let mut drained = false;
+        while self.sent - pump.done() < SPOOL_KEEP {
             let n = r.read(&mut buf)?;
             if n == 0 {
+                drained = true;
                 break;
             }
-            to.write_all(&buf[..n])?;
-            to.flush()?;
-            self.relayed += n as u64;
+            pump.send(buf[..n].to_vec())?;
+            self.sent += n as u64;
         }
-        if let Some(t) = &self.trim
-            && self.relayed - self.freed >= SPOOL_KEEP
-        {
-            free_range(t, self.relayed)?;
-            self.freed = self.relayed;
+        if let Some(t) = &self.trim {
+            let done = pump.done();
+            if self.sparse && done - self.freed >= SPOOL_KEEP {
+                if free_range(t, done).is_ok() {
+                    self.freed = done;
+                } else {
+                    self.sparse = false;
+                }
+            }
+            if t.metadata()?.len() - self.freed > SPOOL_MAX {
+                return Err(std::io::Error::other("the output spool is full"));
+            }
         }
-        Ok(())
+        Ok(drained)
+    }
+
+    /// Waits for the reader to take everything.
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.pump.take().map_or(Ok(()), |mut p| p.finish())
     }
 
     /// Everything not yet taken, as text.
