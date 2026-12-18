@@ -493,17 +493,27 @@ struct Spool {
     active: bool,
     writer: Option<File>,
     reader: Option<File>,
+    /// Our handle on the file the client writes, to free what has been relayed.
+    trim: Option<File>,
+    relayed: u64,
+    freed: u64,
 }
+
+/// How much relayed output is kept on disk before the space is given back.
+const SPOOL_KEEP: u64 = 1 << 20;
 
 impl Spool {
     fn new(dir: &Path, tag: &str, active: bool) -> Result<Self> {
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = dir.join(format!("ssh-{}-{n}-{tag}.tmp", std::process::id()));
-        let (mut writer, mut reader) = (None, None);
+        let (mut writer, mut reader, mut trim) = (None, None, None);
         if active {
-            writer =
-                Some(File::create(&path).with_context(|| format!("creating {}", path.display()))?);
+            let file =
+                File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+            mark_sparse(&file).with_context(|| format!("preparing {}", path.display()))?;
+            trim = Some(file.try_clone().context("duplicating the spool handle")?);
+            writer = Some(file);
             reader =
                 Some(File::open(&path).with_context(|| format!("opening {}", path.display()))?);
         }
@@ -512,6 +522,9 @@ impl Spool {
             active,
             writer,
             reader,
+            trim,
+            relayed: 0,
+            freed: 0,
         })
     }
 
@@ -529,11 +542,21 @@ impl Spool {
         let Some(r) = self.reader.as_mut() else {
             return Ok(());
         };
-        let mut buf = Vec::new();
-        r.read_to_end(&mut buf)?;
-        if !buf.is_empty() {
-            to.write_all(&buf)?;
+        let mut buf = [0; 64 * 1024];
+        loop {
+            let n = r.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            to.write_all(&buf[..n])?;
             to.flush()?;
+            self.relayed += n as u64;
+        }
+        if let Some(t) = &self.trim
+            && self.relayed - self.freed >= SPOOL_KEEP
+        {
+            free_range(t, self.relayed)?;
+            self.freed = self.relayed;
         }
         Ok(())
     }
@@ -546,6 +569,64 @@ impl Spool {
         }
         String::from_utf8_lossy(&text).into_owned()
     }
+}
+
+#[cfg(windows)]
+fn ioctl(f: &File, code: u32, input: *const std::ffi::c_void, len: usize) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    let mut got = 0;
+    // SAFETY: the handle is valid for the borrow and `input` points at `len` bytes.
+    let ok = unsafe {
+        DeviceIoControl(
+            f.as_raw_handle(),
+            code,
+            input,
+            len as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Lets `free_range` give back disk space.
+#[cfg(windows)]
+fn mark_sparse(f: &File) -> std::io::Result<()> {
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+    ioctl(f, FSCTL_SET_SPARSE, std::ptr::null(), 0)
+}
+
+/// Gives back the disk space of the first `end` bytes, which keep reading as zeros.
+#[cfg(windows)]
+fn free_range(f: &File, end: u64) -> std::io::Result<()> {
+    use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_ZERO_DATA};
+    let range = FILE_ZERO_DATA_INFORMATION {
+        FileOffset: 0,
+        BeyondFinalZero: end as i64,
+    };
+    ioctl(
+        f,
+        FSCTL_SET_ZERO_DATA,
+        (&raw const range).cast(),
+        size_of::<FILE_ZERO_DATA_INFORMATION>(),
+    )
+}
+
+// Only Windows spools a pipe, so only there does the file need to stay small.
+#[cfg(not(windows))]
+fn mark_sparse(_: &File) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn free_range(_: &File, _: u64) -> std::io::Result<()> {
+    Ok(())
 }
 
 impl Drop for Spool {
