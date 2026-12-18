@@ -374,9 +374,11 @@ impl Ssh {
             if let Some(status) = child.try_wait().context("waiting for ssh")? {
                 break status;
             }
-            if Instant::now() >= deadline {
+            let full = spool.check_size();
+            if full.is_err() || Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
+                full.context("ssh wrote too much")?;
                 bail!("timed out waiting for ssh");
             }
             std::thread::sleep(pause);
@@ -627,11 +629,19 @@ impl Spool {
                     self.sparse = false;
                 }
             }
-            if t.metadata()?.len() - self.freed > SPOOL_MAX {
-                return Err(std::io::Error::other("the output spool is full"));
-            }
         }
+        self.check_size()?;
         Ok(drained)
+    }
+
+    /// Fails once the file holds more than `SPOOL_MAX` that has not been given back.
+    fn check_size(&self) -> std::io::Result<()> {
+        match &self.trim {
+            Some(t) if t.metadata()?.len() - self.freed > SPOOL_MAX => {
+                Err(std::io::Error::other("the output spool is full"))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Waits for the reader to take everything.
@@ -1098,6 +1108,17 @@ mod tests {
     fn a_stream_with_no_writer_is_left_alone() {
         let (ssh, dir) = fake("relay-none", "exit 0");
         assert_eq!(ssh.run_relayed(ssh.command(), None, None).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_spool_past_its_limit_is_refused() {
+        let dir = std::env::temp_dir().join(format!("vmmbox-spool-max-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spool = Spool::new(&dir, "err", true).unwrap();
+        assert!(spool.check_size().is_ok());
+        spool.trim.as_ref().unwrap().set_len(SPOOL_MAX + 1).unwrap();
+        assert!(spool.check_size().is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
