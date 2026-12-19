@@ -353,8 +353,19 @@ impl Ssh {
         connect_timeout: u32,
         limit: Duration,
     ) -> Result<(i32, String)> {
-        // The client's stderr goes to a file where a pipe would hang it (see `Spool`).
-        let mut spool = Spool::new(&self.dir(), "err", cfg!(windows))?;
+        self.run_capped_via(remote, connect_timeout, limit, cfg!(windows))
+    }
+
+    /// `run_capped`, with the client's stderr going through a file if `spooled`.
+    fn run_capped_via(
+        &self,
+        remote: &str,
+        connect_timeout: u32,
+        limit: Duration,
+        spooled: bool,
+    ) -> Result<(i32, String)> {
+        // On Windows the client's stderr goes to a file where a pipe would hang it (see `Spool`).
+        let mut spool = Spool::new(&self.dir(), "err", spooled)?;
         let mut child = self
             .command()
             .args(["-o", "BatchMode=yes", "-o"])
@@ -389,6 +400,8 @@ impl Ssh {
         if let Some(sig) = local_signal(status) {
             bail!("ssh was terminated by signal {sig}");
         }
+        // ssh may have written past the limit and exited between two polls.
+        spool.check_size().context("ssh wrote too much")?;
         // ssh has exited, so all it wrote is there already.
         let mut said = spool.rest();
         if let Some(mut stderr) = child.stderr.take() {
@@ -1119,6 +1132,16 @@ mod tests {
         assert!(spool.check_size().is_ok());
         spool.trim.as_ref().unwrap().set_len(SPOOL_MAX + 1).unwrap();
         assert!(spool.check_size().is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_probe_that_wrote_too_much_and_exited_is_refused() {
+        let (ssh, dir) = fake("probe-big", "truncate -s 300M /dev/stderr");
+        let err = ssh
+            .run_capped_via("true", 5, Duration::from_secs(20), true)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("too much"), "{err:#}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
