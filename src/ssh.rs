@@ -523,6 +523,17 @@ impl Pump {
         self.done.load(Ordering::Relaxed)
     }
 
+    /// Fails once the writer has stopped, though more may still be sent.
+    fn check(&mut self) -> std::io::Result<()> {
+        if self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+            return Err(self
+                .finish()
+                .err()
+                .unwrap_or_else(|| std::io::ErrorKind::BrokenPipe.into()));
+        }
+        Ok(())
+    }
+
     fn send(&mut self, chunk: Vec<u8>) -> std::io::Result<()> {
         if self.tx.as_ref().is_some_and(|tx| tx.send(chunk).is_ok()) {
             return Ok(());
@@ -624,6 +635,7 @@ impl Spool {
         };
         let mut buf = [0; 64 * 1024];
         let mut drained = false;
+        pump.check()?;
         while self.sent - pump.done() < SPOOL_KEEP {
             let n = r.read(&mut buf)?;
             if n == 0 {
@@ -1114,6 +1126,34 @@ mod tests {
             "the first line came only at the end"
         );
         assert_eq!(out.text(), "first\nsecond\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_writer_that_fails_with_a_full_queue_stops_the_command() {
+        struct Closes(Instant);
+        impl Write for Closes {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                while Instant::now() < self.0 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (ssh, dir) = fake("relay-closed", "head -c 3000000 /dev/zero; exit 0");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_millis(500);
+            let r = ssh.run_relayed(ssh.command(), Some(Box::new(Closes(until))), None);
+            let _ = tx.send(r.is_err());
+        });
+        let failed = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the command hung");
+        assert!(failed);
         let _ = std::fs::remove_dir_all(dir);
     }
 
