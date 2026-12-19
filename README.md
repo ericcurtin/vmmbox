@@ -16,6 +16,7 @@ vmmbox run ubuntu bash    # pulls, creates and starts the VM as needed
                           # (or ubuntu:24.04, fedora:44)
 vmmbox run fedora         # no command: just start the VM
 vmmbox run agenticlinux   # a bootc OS (or agenticlinux:kde)
+vmmbox run agenticlinux:desktop   # a small headless variant, for fast starts
 vmmbox ls                 # also: ps, images, pull, stop, rm, rmi
 vmmbox ls --json          # (or ps --json) one JSON array, for scripts
 ```
@@ -26,6 +27,43 @@ first start, `disk_used_bytes` when the disk file cannot be read.
 AgenticLinux boots as a small cloud image and stages the full OS in the
 background (`journalctl -fu agenticlinux-stage` in the VM). Once `bootc status`
 shows it staged, `vmmbox stop agenticlinux` and run it again.
+
+AgenticLinux variants: `base`, `desktop`, `kde`, `gnome`, `sway`, `cosmic`, `xfce`, `budgie`,
+`fedora44-<variant>` (base, kde, gnome, sway, cosmic, xfce, budgie) and `centos-<variant>` (base, kde, gnome).
+Each is a cloud-init qcow2 in the AgenticLinux releases, `agenticlinux-<variant>-<arch>.qcow2` with a
+`.sha256` beside it.
+
+## Overlay disks
+
+A VM's disk is a thin qcow2 overlay with the pulled image as its read-only backing file, so creating a
+VM takes milliseconds whatever the image's size, and the VM's disk file holds only what the guest wrote.
+The overlay has the virtual size a copy would have had (the guest grows its filesystem at first boot),
+and `ls` and `ps` show the overlay's own size.
+
+* The image cannot be removed (`vmmbox rmi`) or replaced by a newer pull while its VM exists; both say
+  which VM to remove first. `vmmbox rm` removes the VM and never touches the image.
+* Where an overlay cannot be made (an image that is not qcow2, or a QEMU that cannot read the backing
+  file) the disk is a full copy of the image, as before, and the image can be removed freely.
+* VMs made before this keep their own copy of the image.
+
+`VMMBOX_TIMING=1` prints one line per phase on stderr with the milliseconds since the command began
+(ensure image, resolve qemu, create VM, start virtiofs, spawn qemu, QMP up, ssh port open, ssh command ok).
+Without it nothing is measured or printed.
+
+While a guest boots, vmmbox looks at the forwarded SSH port every few milliseconds, so it logs in as soon as
+the guest's sshd greets, and its other waits are short. New VMs are seeded so that sshd 9.8 or newer does not
+count those looks as misbehaviour of the host's address (`PerSourcePenaltyExemptList 10.0.2.2`, written only
+where the guest's OpenSSH has that option); a VM made before this may be refused for a few seconds
+after a slow boot instead.
+
+After the login, vmmbox waits for cloud-init (`cloud-init status --wait`) and checks the shared home, in the
+same login. An image that switches cloud-init off once its first boot has been seeded (it creates cloud-init's
+documented `/etc/cloud/cloud-init.disabled`; the AgenticDesktop image does) is not waited for: on every later
+boot of such a VM the login that proves ssh works also checks the home, one login in all. A guest without the marker
+is waited for as before. The seed of a VM is written once, when it is created, so a VM never boots with a seed that
+differs from the one it was first booted with.
+
+The QEMU bundle and the image are downloaded at the same time on first use, each with its own progress line.
 
 ## QEMU
 

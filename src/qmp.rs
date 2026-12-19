@@ -72,6 +72,16 @@ impl Endpoint {
         }
     }
 
+    /// Whether QEMU is listening on the control channel yet (never on
+    /// platforms without one).
+    pub fn is_up(&self) -> bool {
+        #[cfg(unix)]
+        if let Endpoint::Unix(_) = self {
+            return self.connect().is_ok();
+        }
+        false
+    }
+
     /// Run one QMP command, giving up after `timeout`. The exchange runs on its
     /// own thread so that a QEMU that never answers cannot hold us up.
     #[cfg_attr(not(unix), allow(unused_variables))]

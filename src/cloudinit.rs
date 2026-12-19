@@ -37,6 +37,24 @@ use std::path::Path;
 
 const SEED_SIZE: u64 = 4 << 20;
 
+/// Where the guest's sshd is told not to penalise the host (see
+/// [`PENALTY_EXEMPTION`]).
+const PENALTY_DROPIN: &str = "/etc/ssh/sshd_config.d/11-vmmbox-penalties.conf";
+
+/// sshd 9.8 and newer counts a client that disconnects before it has logged in
+/// against its address, and then refuses that address for a while. Everything
+/// the host connects with arrives from QEMU's own address, 10.0.2.2, and
+/// vmmbox looks at the port often while the guest boots, so that address is
+/// exempted. Older sshd has no such penalty and does not know the option, so
+/// it is only set where the installed version has it.
+const PENALTY_EXEMPTION: &str = "\
+v=$(ssh -V 2>&1 | sed -n 's/^OpenSSH_\\([0-9][0-9]*\\)\\.\\([0-9][0-9]*\\).*/\\1 \\2/p')\n\
+major=${v% *}\n\
+minor=${v#* }\n\
+if [ -n \"$v\" ] && { [ \"$major\" -gt 9 ] || { [ \"$major\" -eq 9 ] && [ \"$minor\" -ge 8 ]; }; }; then\n\
+\x20 printf 'PerSourcePenaltyExemptList 10.0.2.2\\n' > PENALTY_DROPIN\n\
+fi\n";
+
 pub struct Seed<'a> {
     pub hostname: &'a str,
     pub instance_id: &'a str,
@@ -146,8 +164,8 @@ impl Seed<'_> {
     }
 
     pub fn user_data(&self) -> String {
-        let script: String = self
-            .setup_script()
+        let script: String = (self.setup_script()
+            + &PENALTY_EXEMPTION.replace("PENALTY_DROPIN", PENALTY_DROPIN))
             .lines()
             .map(|l| format!("    {l}\n"))
             .collect();
@@ -470,6 +488,63 @@ mod tests {
         assert!(!ud.contains("virtiofs"));
         assert!(!ud.contains("no_create_home"));
         assert!(ud.contains("groupadd"));
+    }
+
+    /// The part of the setup script that exempts the host from sshd's
+    /// penalties, run by `sh` with a fake `ssh -V` and its drop-in in `dir`.
+    #[cfg(unix)]
+    fn exemption_after(version_line: &str, dir: &std::path::Path) -> bool {
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::testutil::write_script(&bin, "ssh", &format!("echo '{version_line}' >&2"));
+        let dropin = dir.join("dropin.conf");
+        let script = PENALTY_EXEMPTION.replace("PENALTY_DROPIN", &dropin.display().to_string());
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env("PATH", path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let written = dropin.exists();
+        if written {
+            assert_eq!(
+                std::fs::read_to_string(&dropin).unwrap(),
+                "PerSourcePenaltyExemptList 10.0.2.2\n"
+            );
+            std::fs::remove_file(&dropin).unwrap();
+        }
+        written
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_host_is_exempted_from_sshd_penalties_only_where_sshd_has_them() {
+        let dir = crate::testutil::temp_dir("penalties");
+        for (line, want) in [
+            ("OpenSSH_9.8p1, OpenSSL 3.2.2 4 Jun 2024", true),
+            ("OpenSSH_9.9p2 Ubuntu-3, OpenSSL 3.4.1", true),
+            ("OpenSSH_10.0p2 Debian-7, OpenSSL 3.5.1", true),
+            ("OpenSSH_9.6p1 Ubuntu-3ubuntu13.5, OpenSSL 3.0.13", false),
+            ("OpenSSH_8.9p1 Ubuntu-3, OpenSSL 3.0.2", false),
+            ("OpenSSH_9.7p1, OpenSSL 3.2.2", false),
+            ("not a version at all", false),
+            ("", false),
+        ] {
+            assert_eq!(exemption_after(line, &dir), want, "{line:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_exemption_is_in_the_setup_script_whether_or_not_the_home_is_shared() {
+        let u = user();
+        for shared in [true, false] {
+            let ud = seed(&u, shared).user_data();
+            assert!(ud.contains(&format!("> {PENALTY_DROPIN}\n")), "{shared}");
+            assert!(ud.contains("PerSourcePenaltyExemptList 10.0.2.2"));
+        }
     }
 
     #[test]

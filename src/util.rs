@@ -1,5 +1,6 @@
 //! Small formatting and quoting helpers shared across the crate.
 
+use anyhow::{Context, Result};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_secs() -> u64 {
@@ -7,6 +8,17 @@ pub fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Open (creating if need be) the file at `path` to take an advisory lock on.
+pub fn open_lock_file(path: &std::path::Path) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))
 }
 
 /// Total size of the regular files under `dir`, not following symlinks.
