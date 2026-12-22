@@ -57,6 +57,10 @@ pub struct VmState {
     pub pid: Option<u32>,
     #[serde(default)]
     pub ssh_port: u16,
+    /// Android guests: the host's loopback port forwarded to the guest's adbd.
+    /// Zero for every other guest.
+    #[serde(default)]
+    pub adb_port: u16,
     #[serde(default)]
     pub started_at: Option<u64>,
     #[serde(default)]
@@ -302,6 +306,7 @@ fn build(
         fsd_pid: None,
         pid: None,
         ssh_port: 0,
+        adb_port: 0,
         booted_before: false,
         whpx_profile: None,
         started_at: None,

@@ -8,14 +8,15 @@
 # qemu-tarballs.sha256), set BUNDLE_REV=1, tag qemu-<version>-r<rev> to publish,
 # then run pin.sh and commit src/qemu_pins.rs. A recipe-only change (build.sh and
 # friends) bumps BUNDLE_REV. Never reuse a tag that exists as a release (11.0.5
-# has r1, r2 and r3; the next free tag is qemu-11.0.5-r4).
+# has r1 to r4; r4 adds rutabaga/gfxstream and SwiftShader on Linux; the next
+# free tag is qemu-11.0.5-r5).
 #
 # 11.0.5 is the newest that works on macOS: 11.1.0-11.1.4 and master (ef02c6be) write
 # to the SET_VRING_KICK fd, a pipe read end without eventfd, so virtio-fs never starts.
 # smoke-test.sh cannot catch it: each bump, read vhost_user_set_vring_kick(), boot a Mac guest.
 QEMU_VERSION=11.0.5
 QEMU_URL=https://download.qemu.org/qemu-$QEMU_VERSION.tar.xz
-BUNDLE_REV=3
+BUNDLE_REV=4
 # Oldest macOS the macOS bundle runs on (the CI runner's); smoke-test.sh checks
 # nothing needs newer. vmmbox will not install the bundle on an older macOS.
 MIN_MACOS=15
@@ -23,3 +24,13 @@ MIN_MACOS=15
 # smoke-test.sh checks no symbol needs newer. Older glibc or non-glibc (Alpine)
 # systems use the system QEMU.
 MIN_GLIBC=2.35
+
+# The host graphics stack of the Android guest (build.sh with rutabaga, gfx.sh
+# on Linux): fetched by commit, built unpatched. Bumping one is a recipe change:
+# bump BUNDLE_REV.
+GFXSTREAM_URL=https://github.com/google/gfxstream.git
+GFXSTREAM_COMMIT=d13e5bf96b75fd98e2c42a4c269cc86cde543bfb
+RUTABAGA_URL=https://github.com/magma-gpu/rutabaga_gfx.git
+RUTABAGA_COMMIT=481477db08f02c1067011393c43551ee469a5eee
+SWIFTSHADER_URL=https://github.com/google/swiftshader.git
+SWIFTSHADER_COMMIT=8c473a111d30c193683b93600b6f571940800d08

@@ -1100,7 +1100,7 @@ mod script_tests {
     /// A `systemd-socket-activate` stand-in: record the arguments and the pid,
     /// create the socket path as the real one would, then wait to be killed.
     const FAKE_ACTIVATE: &str = r#"
-echo "$@" > "$(dirname "$0")/activate.args"
+printf '%s\n' "$*" > "$(dirname "$0")/activate.args"
 echo $$ > "$(dirname "$0")/activate.pid"
 while [ "$1" != -l ]; do shift; done
 : > "$2"

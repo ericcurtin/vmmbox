@@ -21,6 +21,9 @@ pub enum Family {
     /// AgenticLinux, a bootc OS: its root is read-only, so nothing is installed
     /// at first boot; the image has what the guest needs.
     AgenticLinux,
+    /// Google's Android SDK system image, run on QEMU with gfxstream (src/android).
+    /// Not a cloud image: it has its own pull, VM and boot.
+    Android,
 }
 
 #[derive(Debug)]
@@ -75,6 +78,12 @@ pub const DISTROS: &[Distro] = &[
         aliases: &[],
         family: Family::AgenticLinux,
         default_version: "base",
+    },
+    Distro {
+        name: "android",
+        aliases: &[],
+        family: Family::Android,
+        default_version: crate::android::API_LEVEL,
     },
 ];
 
@@ -184,6 +193,7 @@ impl Family {
             // support is untested. Home sharing and the shell work.
             Family::Rhel => &[],
             Family::AgenticLinux => &[], // in the image
+            Family::Android => &[],
         }
     }
 
@@ -211,6 +221,7 @@ impl Family {
             ],
             Family::Rhel => &[],
             Family::AgenticLinux => &[], // in the image
+            Family::Android => &[],
         }
     }
 
@@ -225,7 +236,7 @@ impl Family {
                  apt-get install -y -qq \"linux-modules-extra-$(uname -r)\"",
             ),
             Family::Fedora => Some("dnf install -y -q \"kernel-modules-$(uname -r)\""),
-            Family::Debian | Family::Rhel | Family::AgenticLinux => None,
+            Family::Debian | Family::Rhel | Family::AgenticLinux | Family::Android => None,
         }
     }
 
@@ -240,6 +251,7 @@ impl Family {
             Family::Fedora => all_digits(v),
             Family::Rhel => RHEL_VERSIONS.contains(&v),
             Family::AgenticLinux => AGENTICLINUX_VARIANTS.contains(&v),
+            Family::Android => v == crate::android::API_LEVEL,
         };
         if ok {
             return Ok(());
@@ -262,6 +274,11 @@ impl Family {
             Family::AgenticLinux => bail!(
                 "unknown AgenticLinux variant '{v}' (available: {})",
                 AGENTICLINUX_VARIANTS.join(", ")
+            ),
+            Family::Android => bail!(
+                "unsupported Android version '{v}' (available: {}, the API level the boot \
+                 recipe was tested with)",
+                crate::android::API_LEVEL
             ),
         }
     }
@@ -292,6 +309,7 @@ impl Distro {
             }
             Family::Rhel => rhel_source(self.name, version, arch),
             Family::AgenticLinux => Ok(agenticlinux_source(version, arch)),
+            Family::Android => bail!("Android images come from Google's SDK repository"),
             family => static_source(family, version, arch),
         }
     }
@@ -378,6 +396,7 @@ pub fn static_source(family: Family, v: &str, arch: Arch) -> Result<Source> {
         Family::Fedora => bail!("Fedora sources are resolved from the release listing"),
         Family::Rhel => bail!("RHEL-family sources depend on the distro, not just the family"),
         Family::AgenticLinux => bail!("AgenticLinux sources are not a template of a version"),
+        Family::Android => bail!("Android images come from Google's SDK repository"),
     })
 }
 

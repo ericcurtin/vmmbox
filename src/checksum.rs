@@ -1,11 +1,14 @@
 //! Streaming hashing and parsing of distro checksum files.
 
 use serde::{Deserialize, Serialize};
+use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Algo {
+    /// Only for what publishes nothing stronger: Google's Android SDK repository.
+    Sha1,
     Sha256,
     Sha512,
 }
@@ -13,6 +16,7 @@ pub enum Algo {
 impl Algo {
     pub fn hex_len(self) -> usize {
         match self {
+            Algo::Sha1 => 40,
             Algo::Sha256 => 64,
             Algo::Sha512 => 128,
         }
@@ -20,6 +24,7 @@ impl Algo {
 }
 
 pub enum Hasher {
+    Sha1(Sha1),
     Sha256(Sha256),
     Sha512(Sha512),
 }
@@ -27,6 +32,7 @@ pub enum Hasher {
 impl Hasher {
     pub fn new(algo: Algo) -> Self {
         match algo {
+            Algo::Sha1 => Hasher::Sha1(Sha1::new()),
             Algo::Sha256 => Hasher::Sha256(Sha256::new()),
             Algo::Sha512 => Hasher::Sha512(Sha512::new()),
         }
@@ -34,6 +40,7 @@ impl Hasher {
 
     pub fn update(&mut self, data: &[u8]) {
         match self {
+            Hasher::Sha1(h) => h.update(data),
             Hasher::Sha256(h) => h.update(data),
             Hasher::Sha512(h) => h.update(data),
         }
@@ -41,6 +48,7 @@ impl Hasher {
 
     pub fn finish_hex(self) -> String {
         let bytes: Vec<u8> = match self {
+            Hasher::Sha1(h) => h.finalize().iter().copied().collect(),
             Hasher::Sha256(h) => h.finalize().iter().copied().collect(),
             Hasher::Sha512(h) => h.finalize().iter().copied().collect(),
         };
@@ -104,6 +112,10 @@ mod tests {
         let mut h = Hasher::new(Algo::Sha512);
         h.update(b"abc");
         assert!(h.finish_hex().starts_with("ddaf35a193617aba"));
+        let mut h = Hasher::new(Algo::Sha1);
+        h.update(b"ab");
+        h.update(b"c");
+        assert_eq!(h.finish_hex(), "a9993e364706816aba3e25717850c26c9cd0d89d");
     }
 
     #[test]

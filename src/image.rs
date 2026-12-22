@@ -58,7 +58,7 @@ impl<'a> Images<'a> {
     pub fn find(&self, distro: &str, version: &str, arch: Arch) -> Option<ImageMeta> {
         let dir = self.dir(distro, version, arch);
         let meta = read_meta(&dir)?;
-        dir.join("disk.qcow2").is_file().then_some(meta)
+        has_payload(&dir, &meta).then_some(meta)
     }
 
     pub fn list(&self) -> Result<Vec<ImageMeta>> {
@@ -67,7 +67,7 @@ impl<'a> Images<'a> {
             for version in subdirs(&distro) {
                 for arch in subdirs(&version) {
                     if let Some(meta) = read_meta(&arch)
-                        && arch.join("disk.qcow2").is_file()
+                        && has_payload(&arch, &meta)
                     {
                         out.push(meta);
                     }
@@ -195,6 +195,16 @@ impl<'a> Images<'a> {
                 Ok(m)
             }
         }
+    }
+}
+
+/// Whether the image in `dir` is complete: a cloud image is its one disk, an
+/// Android image is a set of files with `system.img` the largest.
+fn has_payload(dir: &Path, meta: &ImageMeta) -> bool {
+    if meta.distro == crate::android::NAME {
+        crate::android::ImageFiles::new(dir).missing().is_none()
+    } else {
+        dir.join("disk.qcow2").is_file()
     }
 }
 

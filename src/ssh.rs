@@ -264,16 +264,13 @@ pub fn exit_code(status: std::process::ExitStatus) -> i32 {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// An `Ssh` whose "ssh" is the shell script `body`, which gets ssh's real
     /// arguments, so what vmmbox runs on the guest can be checked.
     fn fake(tag: &str, body: &str) -> (Ssh, PathBuf) {
         let dir = std::env::temp_dir().join(format!("vmmbox-ssh-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("ssh");
-        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = crate::testutil::write_ready_script(&dir, "ssh", body);
         let ssh = Ssh {
             ssh: script,
             key: dir.join("key"),
