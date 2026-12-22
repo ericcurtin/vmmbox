@@ -7,7 +7,7 @@
 /// Upstream QEMU version in the bundle, the same on every platform.
 pub const VERSION: &str = "11.0.5";
 /// Bundle revision: bumped when only the build recipe changes.
-pub const REV: u32 = 3;
+pub const REV: u32 = 4;
 /// The oldest macOS major version the macOS bundle runs on.
 pub const MIN_MACOS: u32 = 15;
 /// The oldest glibc (major, minor) the Linux bundles run on.
@@ -15,21 +15,4 @@ pub const MIN_GLIBC: (u32, u32) = (2, 35);
 
 /// SHA-256 of each published archive, by target. A target with no entry has no
 /// bundle, and vmmbox uses the QEMU it finds on the system instead.
-pub const PINS: &[(&str, &str)] = &[
-    (
-        "aarch64-apple-darwin",
-        "8de1ee35cb8a8daf27990905135cf2d6d4db6e285dcfebfeeb4b8344bb597a05",
-    ),
-    (
-        "x86_64-unknown-linux-musl",
-        "1346b8c99ef19333d389182f597dab661fc38bef0b99fe7d4d79346205060e51",
-    ),
-    (
-        "aarch64-unknown-linux-musl",
-        "400f1e38e1ea652c9fa273a40f25981b0232d0ebf065ea58b93d1c0561bcee7d",
-    ),
-    (
-        "x86_64-pc-windows-msvc",
-        "81d8d31a210a2c61a2fc1bec34d29cb173b10170fc875def6ea6b2e373b1bc51",
-    ),
-];
+pub const PINS: &[(&str, &str)] = &[];

@@ -48,7 +48,7 @@ x86_64-pc-windows-msvc) flavour=windows arch=x86_64 ;;
 esac
 case "$flavour" in
 macos) accels="hvf tcg" audio=coreaudio extra_devices=vhost-user-fs-pci ram_backend=memory-backend-shm ;;
-linux) accels="kvm tcg" audio=pa extra_devices=vhost-user-fs-pci ram_backend=memory-backend-memfd ;;
+linux) accels="kvm tcg" audio=pa extra_devices="vhost-user-fs-pci virtio-gpu-rutabaga-pci" ram_backend=memory-backend-memfd ;;
 windows) exe=.exe accels="whpx tcg" audio=dsound ;;
 esac
 case "$arch" in
@@ -150,7 +150,15 @@ runtime_checks() {
 	for d in $extra_devices virtio-sound-pci virtio-blk-pci virtio-net-pci virtio-rng-pci; do
 		grep -q "name \"$d\"" <<<"$devices" || die "missing device $d"
 	done
-	ok "devices: ${extra_devices:+virtio-fs, }sound, blk, net, rng"
+	ok "devices: ${extra_devices:+$extra_devices, }sound, blk, net, rng"
+
+	# gfxstream looks for SwiftShader and the Vulkan loader here.
+	if [ "$flavour" = linux ]; then
+		for f in lib64/vulkan/vk_swiftshader_icd.json lib64/vulkan/libvk_swiftshader.so lib64/vulkan/libvulkan.so.1; do
+			[ -f "$root/bin/$f" ] || die "missing bin/$f"
+		done
+		ok "SwiftShader and the Vulkan loader in bin/lib64/vulkan"
+	fi
 
 	# virtio-fs shares guest RAM with the file server: memfd on Linux, POSIX shm on macOS.
 	if [ -n "$ram_backend" ]; then
@@ -230,6 +238,11 @@ static_linux() {
 		esac
 	done
 	ok "every library resolves inside the bundle (glibc and the loader excepted)"
+
+	# glibc 2.41+ refuses libraries that want an executable stack.
+	for f in "$root"/bin/lib64/vulkan/*.so*; do
+		if readelf -lW "$f" | grep GNU_STACK | grep -q RWE; then die "$f needs an executable stack"; fi
+	done
 
 	# The floor in VERSION must be true: no symbol may need a newer glibc.
 	newest=0

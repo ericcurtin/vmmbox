@@ -99,6 +99,16 @@ fn running(p: &Process) -> bool {
     p.status() != ProcessStatus::Zombie
 }
 
+/// The `Threads:` line of /proc/<pid>/status.
+#[cfg(any(target_os = "linux", test))]
+fn threads_in(status: &str) -> u32 {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Threads:"))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(1)
+}
+
 /// `virtiofsd` (Linux) or `vmmbox virtiofsd` (macOS); the command line is
 /// checked for the latter so a pid reused by another `vmmbox` is left alone.
 fn is_virtiofsd_process(p: &Process) -> bool {
@@ -129,6 +139,18 @@ pub fn is_qemu(pid: u32) -> bool {
     with_process(pid, |p| running(p) && is_qemu_process(p)).unwrap_or(false)
 }
 
+/// Whether `pid` has exited (a zombie) while other threads of it still run: the
+/// kernel is still releasing its memory and devices. Linux only; false elsewhere.
+pub fn exiting(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        let zombie = status.lines().any(|l| l.starts_with("State:\tZ"));
+        return zombie && threads_in(&status) > 1;
+    }
+    let _ = pid;
+    false
+}
+
 /// SIGTERM `pid` if it is QEMU (on Windows, end the process).
 pub fn terminate_qemu(pid: u32) -> bool {
     with_process(pid, |p| {
@@ -145,6 +167,15 @@ pub fn kill_qemu(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_thread_count_is_read_from_proc_status() {
+        assert_eq!(
+            threads_in("Name:\tqemu\nState:\tZ (zombie)\nThreads:\t5\n"),
+            5
+        );
+        assert_eq!(threads_in("Name:\tqemu\n"), 1);
+    }
 
     #[test]
     fn current_process_is_not_qemu() {

@@ -29,11 +29,13 @@ die_tree() {
 # shellcheck disable=SC2016 # literal: the loader expands $ORIGIN
 RPATH_BIN='$ORIGIN/../lib' RPATH_LIB='$ORIGIN'
 
-# Linux: libraries that come from the host (glibc and the loader), never bundled.
+# Linux: libraries that come from the host, never bundled. libgcc_s is included
+# because the host's Mesa, in the same process, needs its own version.
 is_host_lib() {
 	case "$1" in
 	ld-linux*.so* | linux-vdso.so* | libc.so.* | libm.so.* | libdl.so.* | libpthread.so.* | librt.so.* | \
-		libutil.so.* | libresolv.so.* | libanl.so.* | libnsl.so.* | libBrokenLocale.so.* | libnss_*.so.*)
+		libutil.so.* | libresolv.so.* | libanl.so.* | libnsl.so.* | libBrokenLocale.so.* | libnss_*.so.* | \
+		libgcc_s.so.*)
 		return 0
 		;;
 	*) return 1 ;;
