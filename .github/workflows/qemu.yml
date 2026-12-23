@@ -35,8 +35,9 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    # A cold Windows build (MSYS2's slow toolchain) takes about an hour; Linux
-    # and macOS 10 to 30 minutes.
+    # A cold Windows build (MSYS2's slow toolchain) takes about an hour; macOS 10
+    # to 30 minutes; Linux about 90, since it also builds gfxstream, rutabaga_gfx
+    # and SwiftShader for the Android guest (gfx.sh).
     timeout-minutes: ${{ matrix.timeout }}
     # Linux builds in Ubuntu 22.04, the glibc floor (MIN_GLIBC in
     # packaging/qemu/VERSION): the digest is the multi-arch index, so each runner
@@ -57,11 +58,11 @@ jobs:
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-24.04
             container: &ubuntu ubuntu@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
-            timeout: 60
+            timeout: 150
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
             container: *ubuntu
-            timeout: 60
+            timeout: 150
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
             msystem: UCRT64

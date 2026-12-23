@@ -269,7 +269,7 @@ jobs:
           persist-credentials: false
 
       - name: shellcheck
-        run: shellcheck -x -P SCRIPTDIR packaging/render.sh packaging/version.sh packaging/release-tag.sh packaging/qemu/*.sh ci/*.sh
+        run: shellcheck -x -P SCRIPTDIR packaging/render.sh packaging/version.sh packaging/release-tag.sh packaging/qemu/*.sh packaging/android/*.sh ci/*.sh
 
       # MAJOR.MINOR from Cargo.toml (PATCH must stay 0), PATCH = commit count;
       # --apply must leave Cargo.toml and Cargo.lock agreeing.

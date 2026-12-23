@@ -75,9 +75,9 @@ macos)
 linux)
 	[ "$(uname -s)" = Linux ] || die "$TARGET must be built on Linux"
 	[ "$(uname -m)" = "$SYSTEM_ARCH" ] || die "$TARGET must be built on a $SYSTEM_ARCH machine (no cross-compiling)"
-	# Sound goes through PulseAudio (which PipeWire also serves); ALSA, PipeWire
-	# and the GPU stack use the host's own libraries, so they stay out.
-	CONFIGURE_FLAGS=(--enable-tcg --enable-kvm --enable-vhost-user --enable-pa --audio-drv-list=pa)
+	# Sound goes through PulseAudio (which PipeWire also serves); ALSA and PipeWire
+	# use the host's libraries. Rutabaga/gfxstream come from gfx.sh and are bundled.
+	CONFIGURE_FLAGS=(--enable-tcg --enable-kvm --enable-vhost-user --enable-pa --audio-drv-list=pa --enable-rutabaga-gfx)
 	FDT=system
 	;;
 windows)
@@ -158,6 +158,14 @@ windows)
 	STAGE_PREFIX="$(cygpath -m "$STAGE")"
 	;;
 esac
+if [ "$FLAVOUR" = linux ]; then
+	GFX_PREFIX="${GFX_PREFIX:-$WORK/gfx-prefix}"
+	if [ ! -f "$GFX_PREFIX/lib/pkgconfig/rutabaga_gfx_ffi.pc" ]; then
+		step "Building gfxstream, rutabaga_gfx and SwiftShader (gfx.sh)"
+		"$HERE/gfx.sh" "$GFX_PREFIX" --work "$WORK/gfx" --jobs "$JOBS"
+	fi
+	export PKG_CONFIG_PATH="$GFX_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+fi
 step "Configuring ($TARGET)"
 (
 	cd "$SRC"
@@ -214,7 +222,7 @@ macos)
 linux)
 	step "Bundling libraries"
 	strip --strip-unneeded "$STAGE/bin/$SYSTEM_BIN" "$STAGE/bin/$IMG_BIN"
-	"$HERE/bundle-linux.sh" "$STAGE"
+	"$HERE/bundle-linux.sh" "$STAGE" "$GFX_PREFIX"
 	;;
 windows)
 	step "Bundling DLLs"
@@ -254,6 +262,16 @@ licenses/<package>/.
 
 NOTICE
 		cat "$STAGE/licenses/PACKAGES.txt"
+		if [ -n "${GFX_PREFIX:-}" ]; then
+			cat <<NOTICE
+
+The last three entries are not packages: gfxstream (Apache-2.0 or MIT), rutabaga_gfx
+(BSD-3-Clause, with its Rust crates linked in) and SwiftShader (Apache-2.0, with
+the licences of its third-party code) are built unmodified from the commits listed,
+by packaging/qemu/gfx.sh, for the Android guest's graphics. Their licence texts are
+in licenses/gfxstream, licenses/rutabaga_gfx and licenses/swiftshader.
+NOTICE
+		fi
 	fi
 } >"$STAGE/NOTICE.txt"
 if [ "$FLAVOUR" = macos ]; then

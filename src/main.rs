@@ -1,6 +1,7 @@
 //! vmmbox: hardware-accelerated Linux distro VMs that mirror your user account
 //! and share your home directory, on top of QEMU.
 
+mod android;
 mod bundle;
 mod checksum;
 mod cloudinit;
@@ -76,6 +77,10 @@ enum Command {
     Pull {
         /// Distro, optionally with a version: distro[:version]
         image: ImageRef,
+        /// Accept the licence of an image that has one (android): read it first, it is
+        /// never accepted for you
+        #[arg(long)]
+        accept_license: bool,
     },
     /// Remove a pulled image (VMs made from it are unaffected)
     Rmi {
@@ -142,7 +147,10 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             commands::run(&name, &command, mode, x11)
         }
         Command::Images => commands::images().map(|()| 0),
-        Command::Pull { image } => commands::pull(&image).map(|()| 0),
+        Command::Pull {
+            image,
+            accept_license,
+        } => commands::pull(&image, accept_license).map(|()| 0),
         Command::Setup => commands::setup().map(|()| 0),
         #[cfg(target_os = "macos")]
         Command::Virtiofsd {

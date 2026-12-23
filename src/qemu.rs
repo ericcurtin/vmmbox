@@ -369,7 +369,7 @@ impl Qemu {
         }
     }
 
-    fn has_device(&self, name: &str) -> bool {
+    pub fn has_device(&self, name: &str) -> bool {
         self.devices
             .get_or_init(|| self.run_help(&["-device", "help"]))
             .lines()
@@ -497,6 +497,26 @@ impl Qemu {
         bail!(
             "UEFI firmware for aarch64 guests (edk2-aarch64-code.fd) was not found; is QEMU fully installed?"
         )
+    }
+
+    /// A qcow2 overlay at `dest` on the raw image `backing` (its absolute path is
+    /// recorded in the overlay): the guest's writes go to the overlay and the image
+    /// stays as it was downloaded.
+    pub fn create_overlay(&self, backing: &Path, dest: &Path) -> Result<()> {
+        let out = self
+            .command(&self.img)
+            .args(["create", "-q", "-f", "qcow2", "-F", "raw", "-b"])
+            .arg(backing)
+            .arg(dest)
+            .output()
+            .context("running qemu-img")?;
+        if !out.status.success() {
+            bail!(
+                "qemu-img create failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
     }
 
     /// Grow a qcow2 image's virtual size. The file itself stays small: qcow2
@@ -652,14 +672,13 @@ impl Args {
     }
 }
 
-/// Build the QEMU argument list.
-pub fn build_args(l: &Launch) -> Result<Vec<String>> {
-    let mut a = Args::default();
-    let path = |p: &Path| escape(&p.to_string_lossy());
-
-    a.kv("-name", format!("vmmbox-{}", l.name));
-
-    let (machine, accel, cpu) = match (l.platform.arch, l.platform.accel()) {
+/// The machine, accelerator and CPU model for a guest of the host's own
+/// architecture. Never TCG: a host without an accelerator is unsupported.
+pub fn machine_accel_cpu(
+    platform: Platform,
+    whpx_profile: WhpxProfile,
+) -> Result<(&'static str, &'static str, &'static str)> {
+    Ok(match (platform.arch, platform.accel()) {
         (Arch::Aarch64, Accel::Hvf) => ("virt", "hvf", "host"),
         (Arch::Aarch64, Accel::Kvm) => ("virt", "kvm", "host"),
         // QEMU's WHPX documentation launches arm64 guests with `-M virt -cpu host`.
@@ -667,13 +686,23 @@ pub fn build_args(l: &Launch) -> Result<Vec<String>> {
         (Arch::X86_64, Accel::Kvm) => ("q35", "kvm", "host"),
         // No CPU model works on every WHPX host: `max` fails on some CPUs, Haswell
         // hangs under nested virtualization. See `retry_with_compat`.
-        (Arch::X86_64, Accel::Whpx) => l.whpx_profile.parts(),
+        (Arch::X86_64, Accel::Whpx) => whpx_profile.parts(),
         (arch, accel) => bail!(
             "no accelerated machine configuration for {} guests under {}",
             arch.as_str(),
             accel.name()
         ),
-    };
+    })
+}
+
+/// Build the QEMU argument list.
+pub fn build_args(l: &Launch) -> Result<Vec<String>> {
+    let mut a = Args::default();
+    let path = |p: &Path| escape(&p.to_string_lossy());
+
+    a.kv("-name", format!("vmmbox-{}", l.name));
+
+    let (machine, accel, cpu) = machine_accel_cpu(l.platform, l.whpx_profile)?;
     // The virtio-fs server maps guest RAM, so it must be a shareable object.
     let shared_ram = l.share.is_some();
     a.kv(
@@ -793,8 +822,21 @@ pub fn build_args(l: &Launch) -> Result<Vec<String>> {
 /// Start QEMU detached, in the VM's directory `dir` and unable to write a core
 /// file; its output goes to `log`.
 pub fn spawn(qemu: &Qemu, args: &[String], dir: &Path, log: &Path) -> Result<Child> {
+    spawn_with_env(qemu, args, dir, log, &[])
+}
+
+/// [`spawn`] with extra environment variables for QEMU.
+pub fn spawn_with_env(
+    qemu: &Qemu,
+    args: &[String],
+    dir: &Path,
+    log: &Path,
+    env: &[(String, String)],
+) -> Result<Child> {
     let mut cmd = qemu.command(&qemu.system);
-    cmd.args(args).current_dir(dir);
+    cmd.args(args)
+        .current_dir(dir)
+        .envs(env.iter().map(|(k, v)| (k, v)));
     crate::proc::disable_core_dumps(&mut cmd);
     crate::proc::spawn_detached(&mut cmd, log)
 }

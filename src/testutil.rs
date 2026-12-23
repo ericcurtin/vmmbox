@@ -28,6 +28,7 @@ pub fn vm_state(name: &str) -> VmState {
         whpx_profile: None,
         pid: None,
         ssh_port: 2222,
+        adb_port: 0,
         started_at: None,
         cpus: 4,
         memory_bytes: 1 << 30,
@@ -65,6 +66,23 @@ pub fn spawn_retrying(cmd: &mut std::process::Command) -> std::process::Child {
         }
     }
     panic!("could not start {:?}", cmd.get_program());
+}
+
+/// [`write_script`], then run it once where "Text file busy" is retried, so the
+/// test's own runs of it cannot hit that error from another test's fork.
+#[cfg(unix)]
+pub fn write_ready_script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+    use std::process::Stdio;
+    let path = write_script(dir, name, body);
+    let mut child = spawn_retrying(
+        std::process::Command::new(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    path
 }
 
 /// A tiny HTTP server for tests: serves `routes` (path -> body), supports GET

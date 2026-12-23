@@ -1,5 +1,6 @@
 //! Implementations of the `vmmbox` subcommands.
 
+use crate::android;
 use crate::bundle;
 use crate::distro::{self, ImageRef};
 use crate::fsd;
@@ -50,7 +51,7 @@ pub fn setup() -> Result<()> {
 /// Find the QEMU to run, installing vmmbox's own first where one is pinned. A
 /// failed pinned install falls back to the system QEMU; a failed
 /// `VMMBOX_QEMU_ARCHIVE` install is an error.
-fn prepare_qemu(paths: &Paths, platform: Platform) -> Result<Qemu> {
+pub(crate) fn prepare_qemu(paths: &Paths, platform: Platform) -> Result<Qemu> {
     let plan = bundle::plan(platform)?;
     if let Err(e) = bundle::ensure(paths, &plan, Http::new) {
         if plan.is_strict() {
@@ -63,11 +64,29 @@ fn prepare_qemu(paths: &Paths, platform: Platform) -> Result<Qemu> {
     Qemu::locate(platform, paths, plan.search())
 }
 
-pub fn pull(image: &ImageRef) -> Result<()> {
+pub fn pull(image: &ImageRef, accept_license: bool) -> Result<()> {
     let platform = Platform::current()?;
     let paths = Paths::discover()?;
     let version = image.version_or_default();
     let http = Http::new()?;
+    if image.distro.family == distro::Family::Android {
+        android::check_host(platform)?;
+        let (m, downloaded) = android::pull(&paths, &http, platform.arch, accept_license)?;
+        if downloaded {
+            println!(
+                "Pulled {} ({}, {})",
+                m.reference(),
+                m.arch,
+                format_bytes(m.size)
+            );
+        } else {
+            println!("{} is up to date ({})", m.reference(), m.arch);
+        }
+        return Ok(());
+    }
+    if accept_license {
+        bail!("--accept-license only applies to android");
+    }
     match Images::new(&paths).pull(&http, image.distro, &version, platform.arch)? {
         Pulled::Downloaded(m) => println!(
             "Pulled {} ({}, {})",
@@ -111,6 +130,13 @@ pub fn images() -> Result<()> {
 pub fn rmi(r: &ImageRef) -> Result<()> {
     let platform = Platform::current()?;
     let paths = Paths::discover()?;
+    // The Android VM's disks are overlays on the image: without it they are empty shells.
+    if r.distro.family == distro::Family::Android && vm::load(&paths, r.distro.name)?.is_some() {
+        bail!(
+            "the android VM's disks are overlays on this image; remove the VM first with \
+             `vmmbox rm android`, then the image"
+        );
+    }
     let freed = remove_image(&paths, r, platform.arch)?;
     println!(
         "{}:{} removed ({} freed)",
@@ -179,10 +205,20 @@ struct VmJson {
     disk_bytes: u64,
     /// Size of the disk file; null when it cannot be read, not 0.
     disk_used_bytes: Option<u64>,
+    /// Android guests: `adb connect` this host and port. Null for the others, and for
+    /// an Android guest that is not running. (`ssh_port` is null for an Android guest.)
+    adb_host: &'static str,
+    adb_port: Option<u16>,
 }
 
 fn disk_used(vm: &Vm) -> Option<u64> {
-    std::fs::metadata(vm.disk()).ok().map(|m| m.len())
+    // An Android VM's own disk is its /data; the others are the system's overlays.
+    let disk = if vm.state.distro == android::NAME {
+        vm.dir.join("data.qcow2")
+    } else {
+        vm.disk()
+    };
+    std::fs::metadata(disk).ok().map(|m| m.len())
 }
 
 fn absolute_lossy(path: &std::path::Path) -> Result<String> {
@@ -205,7 +241,7 @@ impl VmJson {
             pid,
             started_at: s.started_at.filter(|_| running),
             ssh_host: "127.0.0.1",
-            ssh_port: running.then_some(s.ssh_port),
+            ssh_port: (running && s.adb_port == 0).then_some(s.ssh_port),
             user: s.user.clone(),
             uid: s.uid,
             gid: s.gid,
@@ -218,6 +254,8 @@ impl VmJson {
             memory_bytes: (s.memory_bytes > 0).then_some(s.memory_bytes),
             disk_bytes: s.disk_bytes,
             disk_used_bytes: disk_used(vm),
+            adb_host: "127.0.0.1",
+            adb_port: (running && s.adb_port != 0).then_some(s.adb_port),
         })
     }
 }
@@ -242,9 +280,11 @@ pub fn ps(all: bool, json: bool) -> Result<()> {
         return Ok(());
     }
     let mut rows = vec![
-        ["NAME", "IMAGE", "STATUS", "CPUS", "MEMORY", "DISK", "SSH"]
-            .map(String::from)
-            .to_vec(),
+        [
+            "NAME", "IMAGE", "STATUS", "CPUS", "MEMORY", "DISK", "SSH/ADB",
+        ]
+        .map(String::from)
+        .to_vec(),
     ];
     let mut shown = 0;
     for vm in &vms {
@@ -277,7 +317,15 @@ pub fn ps(all: bool, json: bool) -> Result<()> {
             },
             format!("{} / {}", format_bytes(used), format_bytes(s.disk_bytes)),
             if running {
-                format!("127.0.0.1:{}", s.ssh_port)
+                // Android has no SSH: its endpoint is adb's.
+                format!(
+                    "127.0.0.1:{}",
+                    if s.adb_port != 0 {
+                        s.adb_port
+                    } else {
+                        s.ssh_port
+                    }
+                )
             } else {
                 "-".into()
             },
@@ -373,14 +421,14 @@ fn ensure_running(paths: &Paths, platform: Platform, r: &ImageRef) -> Result<(Vm
     Ok((vm, Some(booted)))
 }
 
-fn free_port() -> Result<u16> {
+pub(crate) fn free_port() -> Result<u16> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).context("finding a free local port")?;
     Ok(listener.local_addr()?.port())
 }
 
 /// The guest kernel's panic message, if the console log has one. Read as bytes:
 /// the console carries escape sequences that a strict UTF-8 read would reject.
-fn guest_panic(console: &std::path::Path) -> Option<String> {
+pub(crate) fn guest_panic(console: &std::path::Path) -> Option<String> {
     let bytes = std::fs::read(console).ok()?;
     find_panic(&String::from_utf8_lossy(&bytes))
 }
@@ -786,11 +834,19 @@ fn request_shutdown(vm: &Vm, endpoint: &Endpoint, limit: Duration) -> Result<()>
 /// Power a VM off within `stop::STOP_BUDGET` (see stop.rs).
 fn stop_vm(paths: &Paths, vm: &mut Vm) -> Result<stop::Stopped> {
     let endpoint = Endpoint::for_vm(paths, &vm.state.name)?;
+    // Android ignores the ACPI power button and has no SSH: its own way to power off.
+    let android = vm.state.distro == android::NAME;
     stop::stop_vm(
         paths,
         vm,
         &endpoint,
-        &|vm, limit| request_shutdown(vm, &endpoint, limit),
+        &|vm, limit| {
+            if android {
+                android::run::request_shutdown(vm, limit)
+            } else {
+                request_shutdown(vm, &endpoint, limit)
+            }
+        },
         &stop::Timing::STANDARD,
     )
 }
@@ -875,6 +931,22 @@ pub enum GuiMode {
 pub fn run(r: &ImageRef, command: &[String], mode: GuiMode, x11: bool) -> Result<i32> {
     let paths = Paths::discover()?;
     let platform = Platform::current()?;
+    if r.distro.family == distro::Family::Android {
+        // No windows, and the shell is adb's: reject what would be silently ignored.
+        if mode != GuiMode::Auto || x11 {
+            bail!(
+                "android has no windows to forward: --gui, --no-gui and --x11 do not apply; \
+                 drive it over adb (`vmmbox run android` prints the endpoint)"
+            );
+        }
+        if r.version
+            .as_deref()
+            .is_some_and(|v| v != android::API_LEVEL)
+        {
+            bail!("only android:{} is available", android::API_LEVEL);
+        }
+        return android::run::run(&paths, platform, command);
+    }
     // The VM is pulled, created and started first if that is still to do.
     let (vm, booted) = ensure_running(&paths, platform, r)?;
     let name = &vm.state.name;
@@ -1505,7 +1577,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    const JSON_KEYS: [&str; 22] = [
+    const JSON_KEYS: [&str; 24] = [
         "name",
         "image",
         "distro",
@@ -1528,6 +1600,8 @@ mod tests {
         "memory_bytes",
         "disk_bytes",
         "disk_used_bytes",
+        "adb_host",
+        "adb_port",
     ];
 
     fn parse_list(json: &str) -> Vec<serde_json::Value> {
@@ -1571,6 +1645,8 @@ mod tests {
             "memory_bytes": 1u64 << 30,
             "disk_bytes": 1u64 << 30,
             "disk_used_bytes": 4096,
+            "adb_host": "127.0.0.1",
+            "adb_port": null,
         });
         assert_eq!(list[0], want);
         let mut keys: Vec<&str> = list[0]
