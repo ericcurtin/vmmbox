@@ -19,6 +19,40 @@ pub fn escape(s: &str) -> String {
     s.replace(',', ",,")
 }
 
+/// The `-audiodev` options for QEMU's PulseAudio backend, or `None` when there
+/// is no server for it to reach.
+///
+/// Without `server=` QEMU requires `<runtime dir>/pulse/pid`, which a server
+/// started on demand (PipeWire's, usually) has not written yet. Naming its
+/// socket lets QEMU connect and start it. A set `PULSE_SERVER` is passed on.
+fn pulse_backend(
+    server: Option<&str>,
+    runtime_dir: Option<&Path>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    if let Some(server) = server {
+        return Some(format!("pa,server={}", escape(server)));
+    }
+    let pulse = runtime_dir?.join("pulse");
+    if exists(&pulse.join("pid")) {
+        return Some("pa".to_string());
+    }
+    let socket = pulse.join("native");
+    if !exists(&socket) {
+        return None;
+    }
+    // A lossy path would name another socket.
+    Some(format!("pa,server=unix:{}", escape(socket.to_str()?)))
+}
+
+fn host_pulse_backend() -> Option<String> {
+    let server = std::env::var("PULSE_SERVER").ok().filter(|s| !s.is_empty());
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from);
+    pulse_backend(server.as_deref(), runtime_dir.as_deref(), |p| p.exists())
+}
+
 /// Where package managers put QEMU when it isn't on PATH.
 fn well_known_dirs(os: Os) -> Vec<PathBuf> {
     match os {
@@ -431,8 +465,11 @@ impl Qemu {
                 };
                 preferred
                     .iter()
-                    .find(|b| available.contains(b))?
-                    .to_string()
+                    .filter(|b| available.contains(b))
+                    .find_map(|&b| match b {
+                        "pa" => host_pulse_backend(),
+                        other => Some(other.to_string()),
+                    })?
             }
         };
         let virtio = self.has_device("virtio-sound-pci");
@@ -977,6 +1014,63 @@ mod tests {
             gpu: None,
             whpx_profile: WhpxProfile::Legacy,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pulse_backend_follows_what_the_host_has() {
+        let dir = Path::new("/run/user/1000");
+        let only = |names: &'static [&'static str]| {
+            move |p: &Path| names.iter().any(|n| p == dir.join("pulse").join(n))
+        };
+        // A running server: the backend as before.
+        assert_eq!(
+            pulse_backend(None, Some(dir), only(&["pid", "native"])).as_deref(),
+            Some("pa")
+        );
+        assert_eq!(
+            pulse_backend(None, Some(dir), only(&["pid"])).as_deref(),
+            Some("pa")
+        );
+        // A socket without a pidfile: name the socket.
+        assert_eq!(
+            pulse_backend(None, Some(dir), only(&["native"])).as_deref(),
+            Some("pa,server=unix:/run/user/1000/pulse/native")
+        );
+        // Nothing of PulseAudio, or nowhere to look: no sound is asked for.
+        assert_eq!(pulse_backend(None, Some(dir), only(&[])), None);
+        assert_eq!(pulse_backend(None, None, only(&["pid", "native"])), None);
+        // A configured server wins over whatever the default paths hold.
+        assert_eq!(
+            pulse_backend(Some("unix:/x/native"), Some(dir), only(&["native"])).as_deref(),
+            Some("pa,server=unix:/x/native")
+        );
+        assert_eq!(
+            pulse_backend(Some("host,1"), None, only(&[])).as_deref(),
+            Some("pa,server=host,,1")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_pulse_socket_is_not_guessed() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = Path::new(std::ffi::OsStr::from_bytes(b"/run/user/\xff"));
+        assert_eq!(
+            pulse_backend(None, Some(dir), |p| p.ends_with("native")),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pulse_socket_paths_are_escaped_for_the_option() {
+        let dir = Path::new("/run/user/a,b");
+        let socket_only = |p: &Path| p.ends_with("native");
+        assert_eq!(
+            pulse_backend(None, Some(dir), socket_only).as_deref(),
+            Some("pa,server=unix:/run/user/a,,b/pulse/native")
+        );
     }
 
     #[cfg(unix)]
