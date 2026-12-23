@@ -63,6 +63,8 @@ fn state_for(arch: Arch, version: &str) -> VmState {
         fsd_pid: None,
         booted_before: false,
         whpx_profile: None,
+        // `rmi` guards the Android images itself.
+        overlay: false,
         pid: None,
         ssh_port: 0,
         adb_port: 0,

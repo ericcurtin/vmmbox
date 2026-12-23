@@ -93,6 +93,7 @@ const RHEL_VERSIONS: &[&str] = &["9", "10"];
 /// The AgenticLinux variants with a cloud-init qcow2 in its releases.
 const AGENTICLINUX_VARIANTS: &[&str] = &[
     "base",
+    "desktop",
     "kde",
     "gnome",
     "sway",
@@ -347,17 +348,34 @@ fn rhel_source(distro: &str, v: &str, arch: Arch) -> Result<Source> {
     })
 }
 
+const AGENTICLINUX_RELEASES: &str =
+    "https://github.com/agenticlinux/agenticlinux/releases/latest/download/";
+
+// Testing hook: `VMMBOX_AGENTICLINUX_URL` replaces the release base URL, to
+// try an image before it is released.
+fn agenticlinux_base() -> String {
+    match std::env::var("VMMBOX_AGENTICLINUX_URL") {
+        Ok(u) if !u.trim().is_empty() => {
+            let mut u = u.trim().to_string();
+            if !u.ends_with('/') {
+                u.push('/');
+            }
+            u
+        }
+        _ => AGENTICLINUX_RELEASES.to_string(),
+    }
+}
+
 /// A small cloud-init disk per variant and architecture (the full image is over
 /// a release asset's 2 GiB) that stages the full OS for the next boot, with its
 /// checksum in a file beside it.
 fn agenticlinux_source(variant: &str, arch: Arch) -> Source {
+    agenticlinux_source_at(&agenticlinux_base(), variant, arch)
+}
+
+fn agenticlinux_source_at(base: &str, variant: &str, arch: Arch) -> Source {
     let file = format!("agenticlinux-{variant}-{}.qcow2", arch.as_str());
-    simple(
-        "https://github.com/agenticlinux/agenticlinux/releases/latest/download/",
-        &file,
-        &format!("{file}.sha256"),
-        Algo::Sha256,
-    )
+    simple(base, &file, &format!("{file}.sha256"), Algo::Sha256)
 }
 
 fn simple(url_dir: &str, file: &str, sums: &str, algo: Algo) -> Source {
@@ -596,14 +614,14 @@ mod tests {
 
     #[test]
     fn agenticlinux_urls() {
-        let s = agenticlinux_source("kde", Arch::X86_64);
+        let s = agenticlinux_source_at(AGENTICLINUX_RELEASES, "kde", Arch::X86_64);
         assert_eq!(
             s.url,
             "https://github.com/agenticlinux/agenticlinux/releases/latest/download/agenticlinux-kde-x86_64.qcow2"
         );
         assert_eq!(s.checksum_url, format!("{}.sha256", s.url));
         assert_eq!(s.file_name, "agenticlinux-kde-x86_64.qcow2");
-        let s = agenticlinux_source("fedora44-base", Arch::Aarch64);
+        let s = agenticlinux_source_at(AGENTICLINUX_RELEASES, "fedora44-base", Arch::Aarch64);
         assert!(s.url.ends_with("/agenticlinux-fedora44-base-aarch64.qcow2"));
         // The release's `.sha256` is `sha256sum`'s output: hash, two spaces, name.
         let line = format!("{}  {}\n", "a".repeat(64), s.file_name);
@@ -615,6 +633,23 @@ mod tests {
         assert!(Family::AgenticLinux.audio_packages().is_empty());
         assert!(Family::AgenticLinux.gui_packages().is_empty());
         assert_eq!(Family::AgenticLinux.kernel_modules_cmd(), None);
+    }
+
+    #[test]
+    fn the_desktop_variant_is_a_plain_cloud_image() {
+        let r = parse("agenticlinux:desktop").unwrap();
+        assert_eq!(r.version.as_deref(), Some("desktop"));
+        assert!(AGENTICLINUX_VARIANTS.contains(&"desktop"));
+        let base = "http://127.0.0.1:8000/";
+        let s = agenticlinux_source_at(base, "desktop", Arch::X86_64);
+        assert_eq!(
+            s.url,
+            "http://127.0.0.1:8000/agenticlinux-desktop-x86_64.qcow2"
+        );
+        assert_eq!(s.checksum_url, format!("{}.sha256", s.url));
+        assert_eq!(s.file_name, "agenticlinux-desktop-x86_64.qcow2");
+        let s = agenticlinux_source_at(base, "desktop", Arch::Aarch64);
+        assert!(s.url.ends_with("/agenticlinux-desktop-aarch64.qcow2"));
     }
 
     #[test]

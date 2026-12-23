@@ -330,8 +330,8 @@ pub fn write_data_disk(dest: &Path) -> Result<()> {
 /// The disks of a new Android VM in `dir`: overlays on the image's system and
 /// metadata disks, and a fresh `/data`.
 pub fn create_disks(qemu: &Qemu, image: &ImageFiles, files: &launch::VmFiles) -> Result<()> {
-    qemu.create_overlay(&image.system, &files.system())?;
-    qemu.create_overlay(&image.metadata, &files.metadata())?;
+    qemu.create_overlay(&image.system, "raw", &files.system(), None)?;
+    qemu.create_overlay(&image.metadata, "raw", &files.metadata(), None)?;
     write_data_disk(&files.data())
 }
 

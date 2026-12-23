@@ -257,14 +257,9 @@ mod tests {
 
     #[test]
     fn id_translation_is_detected_from_the_help_text() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("vmmbox-fsd-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testutil::temp_dir("fsd");
         let fake = |name: &str, help: &str| {
-            let p = dir.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\necho '{help}'\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-            p
+            crate::testutil::write_ready_script(&dir, name, &format!("echo '{help}'"))
         };
         let new = fake("new", "  --translate-uid <MAP>  Translate uids");
         let old = fake("old", "  --uid-map <MAP>  Map uids");
