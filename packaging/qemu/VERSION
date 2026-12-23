@@ -2,21 +2,27 @@
 # here and by the workflows.
 #
 # Unmodified upstream QEMU, no patches: the inputs are the release tarball named
-# here (SHA-256 in qemu-tarballs.sha256) and the configure flags in build.sh.
+# here (SHA-256 in qemu-tarballs.sha256), the configure flags in build.sh and the
+# device lists in devices/ (add a device there when src/ starts using one;
+# check-devices.sh fails until you do).
 #
 # To bump QEMU: change QEMU_VERSION (add the tarball's checksum to
 # qemu-tarballs.sha256), set BUNDLE_REV=1, tag qemu-<version>-r<rev> to publish,
 # then run pin.sh and commit src/qemu_pins.rs. A recipe-only change (build.sh and
 # friends) bumps BUNDLE_REV. Never reuse a tag that exists as a release (11.0.5
-# has r1 to r4; r4 adds rutabaga/gfxstream and SwiftShader on Linux; the next
-# free tag is qemu-11.0.5-r5).
+# has r1 to r5; r4 adds rutabaga/gfxstream and SwiftShader on Linux; the next
+# free tag is qemu-11.0.5-r6).
+#
+# CI cannot start the aarch64 Linux machine (GitHub's Arm runners have no KVM), so
+# before pinning, run SMOKE_REQUIRE_START=1 packaging/qemu/smoke-test.sh --runtime-only <root>
+# aarch64-unknown-linux-musl on a KVM Arm host.
 #
 # 11.0.5 is the newest that works on macOS: 11.1.0-11.1.4 and master (ef02c6be) write
 # to the SET_VRING_KICK fd, a pipe read end without eventfd, so virtio-fs never starts.
 # smoke-test.sh cannot catch it: each bump, read vhost_user_set_vring_kick(), boot a Mac guest.
 QEMU_VERSION=11.0.5
 QEMU_URL=https://download.qemu.org/qemu-$QEMU_VERSION.tar.xz
-BUNDLE_REV=4
+BUNDLE_REV=5
 # Oldest macOS the macOS bundle runs on (the CI runner's); smoke-test.sh checks
 # nothing needs newer. vmmbox will not install the bundle on an older macOS.
 MIN_MACOS=15

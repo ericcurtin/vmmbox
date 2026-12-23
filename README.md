@@ -70,7 +70,9 @@ vmmbox ships unmodified upstream QEMU, one version on every bundled platform (`p
 | Windows x86_64 (Windows 10 or newer) | `x86_64-pc-windows-msvc` bundle |
 | Windows arm64 (QEMU does not build with MSYS2's CLANGARM64 toolchain), Alpine, glibc older than 2.35, macOS older than 15 | the system's QEMU |
 
-The pinned bundle is revision 4 (`qemu-11.0.5-r4`), which adds rutabaga_gfx, gfxstream and SwiftShader to the Linux bundles for `android`.
+The pinned bundle is revision 5 (`qemu-11.0.5-r5`), built from the device lists without TCG on Linux.
+
+A bundle holds only what vmmbox asks QEMU for: the emulator of the host's own architecture, `qemu-img`, and the devices in `packaging/qemu/devices/`. The Linux bundles have no TCG, since vmmbox only runs accelerated guests; macOS and Windows keep it. `check-devices.sh`, run by `smoke-test.sh`, fails the bundle build when `src/` asks for a device the lists lack.
 
 ```
 VMMBOX_QEMU=system                 # never use vmmbox's QEMU
@@ -79,7 +81,7 @@ VMMBOX_QEMU_ARCHIVE=/path/vmmbox-qemu-<version>-r<rev>-<target>.tar.xz
 
 `VMMBOX_QEMU_ARCHIVE` installs a local bundle (try one from `packaging/qemu/build.sh <target>`) with no pin check, warns each time, and fails rather than fall back. Setting both is an error.
 
-To bump QEMU: edit `packaging/qemu/VERSION` and `qemu-tarballs.sha256`, push the tag `qemu-<version>-r<rev>`, run `packaging/qemu/pin.sh`, commit `src/qemu_pins.rs`. A recipe-only change bumps `BUNDLE_REV`. The shared version is 11.0.5; 11.1.x breaks virtio-fs on macOS (see `VERSION`), so re-check that before pinning newer. The next free tag is `qemu-11.0.5-r5`.
+To bump QEMU: edit `packaging/qemu/VERSION` and `qemu-tarballs.sha256`, push the tag `qemu-<version>-r<rev>`, run `packaging/qemu/pin.sh`, commit `src/qemu_pins.rs`. A recipe-only change bumps `BUNDLE_REV`. The shared version is 11.0.5; 11.1.x breaks virtio-fs on macOS (see `VERSION`), so re-check that before pinning newer. The next free tag is `qemu-11.0.5-r6`.
 
 ## Android
 
