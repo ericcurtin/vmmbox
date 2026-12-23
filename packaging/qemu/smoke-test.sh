@@ -9,10 +9,15 @@
 # repeats them on a clean machine with no build dependencies.
 #
 # Targets are those of build.sh. Each must have its accelerator built in (hvf,
-# kvm, whpx) plus tcg, even if this machine cannot use it.
+# kvm, whpx), even if this machine cannot use it. Linux builds have no TCG;
+# macOS and Windows builds keep it.
 #
 # SMOKE_MIN_MACOS and SMOKE_MIN_GLIBC override the floors in VERSION, to test the
 # checks on a machine newer than the floor.
+#
+# The aarch64 Linux bundle has no TCG, so its machine start needs a writable
+# /dev/kvm; without one the check is SKIPPED (a warning, not a pass).
+# SMOKE_REQUIRE_START=1 makes the skip a failure: set it on a KVM host.
 
 set -euo pipefail
 
@@ -48,13 +53,13 @@ x86_64-pc-windows-msvc) flavour=windows arch=x86_64 ;;
 esac
 case "$flavour" in
 macos) accels="hvf tcg" audio=coreaudio extra_devices=vhost-user-fs-pci ram_backend=memory-backend-shm ;;
-linux) accels="kvm tcg" audio=pa extra_devices="vhost-user-fs-pci virtio-gpu-rutabaga-pci" ram_backend=memory-backend-memfd ;;
+linux) accels="kvm" audio=pa extra_devices="vhost-user-fs-pci virtio-gpu-rutabaga-pci" ram_backend=memory-backend-memfd ;;
 windows) exe=.exe accels="whpx tcg" audio=dsound ;;
 esac
 case "$arch" in
 x86_64)
 	machine=q35
-	firmware="bios-256k.bin vgabios-stdvga.bin kvmvapic.bin linuxboot_dma.bin"
+	firmware="bios-256k.bin kvmvapic.bin linuxboot_dma.bin"
 	;;
 aarch64)
 	machine=virt
@@ -126,6 +131,16 @@ start_paused() {
 	wait "$pid" 2>/dev/null || true
 }
 
+# A check that could not run is not a pass: say so loudly, and fail if
+# SMOKE_REQUIRE_START=1.
+skipped=""
+skip_start() {
+	[ "${SMOKE_REQUIRE_START:-}" != 1 ] || die "$1 (SMOKE_REQUIRE_START=1)"
+	skipped="$1"
+	printf 'smoke-test: SKIPPED: %s\n' "$1" >&2
+	if [ -n "${GITHUB_ACTIONS:-}" ]; then printf '::warning::smoke-test SKIPPED: %s; run it on a KVM host with SMOKE_REQUIRE_START=1 before pinning\n' "$1"; fi
+}
+
 # ---------------------------------------------------------------- runtime
 runtime_checks() {
 	local out devices d f accel
@@ -160,6 +175,9 @@ runtime_checks() {
 		ok "SwiftShader and the Vulkan loader in bin/lib64/vulkan"
 	fi
 
+	# Everything else that src/qemu.rs can ask for.
+	"$HERE/check-devices.sh" "$qemu" "$target" || die "the QEMU lacks something vmmbox asks for (see above)"
+
 	# virtio-fs shares guest RAM with the file server: memfd on Linux, POSIX shm on macOS.
 	if [ -n "$ram_backend" ]; then
 		out="$(q -object help)"
@@ -181,11 +199,28 @@ runtime_checks() {
 	ok "firmware and ROMs"
 
 	# QEMU must find its firmware relative to itself, not in the build prefix: start
-	# a paused machine with the firmware looked up by name.
+	# a paused machine with the firmware looked up by name. Without TCG (Linux),
+	# x86_64 uses the test accelerator (no guest runs) and aarch64 needs KVM.
 	out="$(q -L help)"
 	grep -Eq 'share[/\\]qemu' <<<"$out" || die "QEMU does not search the bundle's share/qemu (-L help said: $out)"
-	local args=(-machine "$machine" -accel tcg -display none -nodefaults -S -monitor none -serial none)
-	if [ "$arch" = aarch64 ]; then args+=(-cpu max -bios edk2-aarch64-code.fd); fi
+	local args=(-machine "$machine" -display none -nodefaults -S -monitor none -serial none)
+	if [ "$arch" = aarch64 ]; then args+=(-bios edk2-aarch64-code.fd); fi
+	case "$accels" in
+	*tcg*)
+		args+=(-accel tcg)
+		if [ "$arch" = aarch64 ]; then args+=(-cpu max); fi
+		;;
+	*)
+		if [ "$arch" = x86_64 ]; then
+			args+=(-accel qtest)
+		elif [ -w /dev/kvm ]; then
+			args+=(-accel kvm -cpu host)
+		else
+			skip_start "no writable /dev/kvm: the $machine machine was not started"
+			return 0
+		fi
+		;;
+	esac
 	start_paused "${args[@]}"
 	ok "starts a $machine machine and finds its firmware in the bundle"
 }
@@ -280,4 +315,8 @@ fi
 if [ "$phase" != static ]; then
 	runtime_checks
 fi
-printf 'smoke-test: all checks passed\n' >&2
+if [ -n "$skipped" ]; then
+	printf 'smoke-test: checks passed, but SKIPPED: %s\n' "$skipped" >&2
+else
+	printf 'smoke-test: all checks passed\n' >&2
+fi

@@ -72,6 +72,8 @@ vmmbox ships unmodified upstream QEMU, one version on every bundled platform (`p
 
 The pinned bundle is revision 4 (`qemu-11.0.5-r4`), which adds rutabaga_gfx, gfxstream and SwiftShader to the Linux bundles for `android`.
 
+A bundle holds only what vmmbox asks QEMU for: the emulator of the host's own architecture, `qemu-img`, and the devices in `packaging/qemu/devices/`. The Linux bundles have no TCG, since vmmbox only runs accelerated guests; macOS and Windows keep it. `check-devices.sh`, run by `smoke-test.sh`, fails the bundle build when `src/` asks for a device the lists lack.
+
 ```
 VMMBOX_QEMU=system                 # never use vmmbox's QEMU
 VMMBOX_QEMU_ARCHIVE=/path/vmmbox-qemu-<version>-r<rev>-<target>.tar.xz

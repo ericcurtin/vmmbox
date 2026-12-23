@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build vmmbox's QEMU bundle from the unmodified upstream tarball named in
-# VERSION: no patches, only the configure flags below.
+# VERSION: no patches, only the configure flags below and the device lists in
+# devices/.
 #
 #   packaging/qemu/build.sh <target> [--work DIR] [--out DIR] [--jobs N]
 #
@@ -61,9 +62,10 @@ esac
 
 # CONFIGURE_FLAGS: the per-platform ones (the shared ones are at configure).
 # KEEP_SHARE: the only files kept from share/qemu, as patterns: the firmware for
-# the architecture plus the network boot ROMs QEMU loads for virtio-net.
-KEEP_X86=('bios*.bin' 'vgabios*.bin' kvmvapic.bin linuxboot_dma.bin multiboot_dma.bin pvh.bin 'efi-*.rom')
-KEEP_ARM=(edk2-aarch64-code.fd edk2-arm-vars.fd edk2-licenses.txt 'efi-*.rom')
+# the architecture plus the network boot ROM QEMU loads for virtio-net (no VGA
+# BIOS: there is no display adapter).
+KEEP_X86=(bios-256k.bin kvmvapic.bin linuxboot_dma.bin multiboot_dma.bin pvh.bin efi-virtio.rom)
+KEEP_ARM=(edk2-aarch64-code.fd edk2-arm-vars.fd edk2-licenses.txt efi-virtio.rom)
 case "$FLAVOUR" in
 macos)
 	[ "$(uname -s)" = Darwin ] || die "$TARGET must be built on macOS"
@@ -77,7 +79,8 @@ linux)
 	[ "$(uname -m)" = "$SYSTEM_ARCH" ] || die "$TARGET must be built on a $SYSTEM_ARCH machine (no cross-compiling)"
 	# Sound goes through PulseAudio (which PipeWire also serves); ALSA and PipeWire
 	# use the host's libraries. Rutabaga/gfxstream come from gfx.sh and are bundled.
-	CONFIGURE_FLAGS=(--enable-tcg --enable-kvm --enable-vhost-user --enable-pa --audio-drv-list=pa --enable-rutabaga-gfx)
+	# No TCG: vmmbox only runs KVM guests.
+	CONFIGURE_FLAGS=(--disable-tcg --enable-kvm --enable-vhost-user --enable-pa --audio-drv-list=pa --enable-rutabaga-gfx)
 	FDT=system
 	;;
 windows)
@@ -91,7 +94,10 @@ windows)
 	;;
 esac
 case "$SYSTEM_ARCH" in
-x86_64) KEEP_SHARE=("${KEEP_X86[@]}") ;;
+x86_64)
+	KEEP_SHARE=("${KEEP_X86[@]}")
+	CONFIGURE_FLAGS+=(--disable-fdt) # only the microvm machine needs it
+	;;
 aarch64)
 	KEEP_SHARE=("${KEEP_ARM[@]}")
 	CONFIGURE_FLAGS+=(--enable-fdt="$FDT")
@@ -139,6 +145,10 @@ UNPACK_SKIP=()
 tar -xf "$TARBALL" -C "$SRC" --strip-components=1 ${UNPACK_SKIP[@]+"${UNPACK_SKIP[@]}"}
 
 # ---------------------------------------------------------------- configure + build
+# The device list (devices/), read from QEMU's source tree: --with-devices-<arch>=vmmbox.
+DEVICES=("$HERE/devices/$SYSTEM_ARCH.mak" "$HERE/devices/common.mak")
+if [ "$FLAVOUR" != windows ]; then DEVICES+=("$HERE/devices/vhost-user-fs.mak"); fi
+cat "${DEVICES[@]}" >"$SRC/configs/devices/$SYSTEM_TARGET/vmmbox.mak"
 # QEMU's configure needs tomli on Python older than 3.11, and its bundled wheels
 # lack it: use a venv with a pinned version.
 PYTHON="${PYTHON:-python3}"
@@ -174,6 +184,7 @@ step "Configuring ($TARGET)"
 		--prefix="${STAGE_PREFIX:-$STAGE}" \
 		--target-list="$SYSTEM_TARGET" \
 		--without-default-features \
+		--without-default-devices --with-devices-"$SYSTEM_ARCH"=vmmbox \
 		--enable-slirp --enable-tools --enable-zstd --enable-pixman \
 		"${CONFIGURE_FLAGS[@]}"
 	if [ "$CONFIGURE_ONLY" = 1 ]; then
@@ -243,7 +254,8 @@ vmmbox QEMU $QEMU_VERSION (bundle revision $BUNDLE_REV) for $TARGET
 This is UNMODIFIED upstream QEMU, built from the release tarball
   $QEMU_URL
   sha256 $QEMU_SHA256
-with the configure flags in packaging/qemu/build.sh of
+with the configure flags in packaging/qemu/build.sh and the device list in
+packaging/qemu/devices/ of
   https://github.com/ericcurtin/vmmbox (commit $BUILT_FROM).
 No patches are applied. That tarball is the complete corresponding source; to
 rebuild this bundle, run packaging/qemu/build.sh $TARGET at that commit.
