@@ -34,8 +34,58 @@ pub fn spawn_detached(cmd: &mut Command, log: &Path) -> Result<Child> {
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
 
+    #[cfg(windows)]
+    let _private = StdHandlesPrivate::new();
     cmd.spawn()
         .with_context(|| format!("starting {}", cmd.get_program().to_string_lossy()))
+}
+
+/// While alive, a child does not inherit our stdin, stdout and stderr. Windows
+/// passes every inheritable handle on, so a detached child that outlives vmmbox
+/// would hold the pipe that captures our output open for ever.
+#[cfg(windows)]
+struct StdHandlesPrivate(Vec<(windows_sys::Win32::Foundation::HANDLE, u32)>);
+
+#[cfg(windows)]
+impl StdHandlesPrivate {
+    fn new() -> Self {
+        use windows_sys::Win32::Foundation::{
+            GetHandleInformation, HANDLE_FLAG_INHERIT, SetHandleInformation,
+        };
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        let mut saved = Vec::new();
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: plain queries and flag changes on this process's own handles.
+            unsafe {
+                let h = GetStdHandle(which);
+                let mut flags = 0;
+                if !h.is_null()
+                    && h != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
+                    && GetHandleInformation(h, &mut flags) != 0
+                    && flags & HANDLE_FLAG_INHERIT != 0
+                    && SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) != 0
+                {
+                    saved.push((h, flags));
+                }
+            }
+        }
+        Self(saved)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StdHandlesPrivate {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        for (h, flags) in &self.0 {
+            // SAFETY: restores the flag this struct cleared on a handle that is still open.
+            unsafe {
+                SetHandleInformation(*h, HANDLE_FLAG_INHERIT, flags & HANDLE_FLAG_INHERIT);
+            }
+        }
+    }
 }
 
 /// Keep `cmd`'s process from dumping guest RAM in a crash: RLIMIT_CORE=0, and on

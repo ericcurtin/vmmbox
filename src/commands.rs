@@ -13,8 +13,9 @@ use crate::qemu::{self, Audio, Gpu, Launch, Qemu, WhpxMode, WhpxProfile};
 use crate::qmp::Endpoint;
 use crate::resources;
 use crate::share::{self, Transport};
-use crate::ssh::Ssh;
+use crate::ssh::{self, Ssh};
 use crate::stop;
+use crate::timing;
 use crate::util::{
     dir_size, format_ago, format_bytes, format_duration, now_secs, sh_quote, table, tail_lines,
 };
@@ -29,6 +30,12 @@ use std::time::{Duration, Instant};
 
 /// How long to wait for a guest to accept SSH after QEMU starts.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
+/// How often the console log is searched for a kernel panic while booting.
+const PANIC_CHECK_EVERY: Duration = Duration::from_secs(2);
+/// Wait (300 s at most) for cloud-init, unless the image has switched it off
+/// with its marker file after the first boot.
+const CLOUD_INIT_WAIT: &str =
+    "[ -e /etc/cloud/cloud-init.disabled ] || sudo -n timeout 300 cloud-init status --wait";
 /// Lines at the end of QEMU's log searched for a WHPX error.
 const WHPX_LOG_LINES: usize = 50;
 /// The longest the power-off request may take through QMP and through SSH.
@@ -147,8 +154,8 @@ pub fn rmi(r: &ImageRef) -> Result<()> {
     Ok(())
 }
 
-/// Delete a pulled image, returning the bytes freed. VMs made from it keep
-/// working: each has its own copy of the disk.
+/// Delete a pulled image, returning the bytes freed. Refuses while a VM's
+/// overlay disk stands on it.
 fn remove_image(paths: &Paths, r: &ImageRef, arch: Arch) -> Result<u64> {
     let images = Images::new(paths);
     let version = r.version_or_default();
@@ -401,24 +408,49 @@ fn ensure_running(paths: &Paths, platform: Platform, r: &ImageRef) -> Result<(Vm
 
     // Check every prerequisite up front, before downloading gigabytes.
     platform.check_accel()?;
-    let qemu = prepare_qemu(paths, platform)?;
-    qemu.require_accel(platform.accel())?;
     Ssh::require_client()?;
 
-    let mut vm = match existing {
-        Some(vm) => vm,
+    let (qemu, mut vm) = match existing {
+        Some(vm) => {
+            let qemu = qemu_ready(paths, platform)?;
+            timing::mark("resolve qemu");
+            (qemu, vm)
+        }
         None => {
             let user = host::current_user()?;
             let version = r.version_or_default();
             let images = Images::new(paths);
-            let image = images.ensure(&Http::new()?, r.distro, &version, platform.arch)?;
+            // Fetched at the same time, each with its own progress line.
+            let (qemu, image) = std::thread::scope(|s| {
+                let image = s.spawn(|| -> Result<_> {
+                    let image = images.ensure(&Http::new()?, r.distro, &version, platform.arch)?;
+                    timing::mark("ensure image");
+                    Ok(image)
+                });
+                let qemu = qemu_ready(paths, platform);
+                timing::mark("resolve qemu");
+                let image = image
+                    .join()
+                    .unwrap_or_else(|_| bail!("the image download panicked"));
+                (qemu, image)
+            });
+            let (qemu, image) = (qemu?, image?);
             eprintln!("Creating VM '{name}' from {}...", image.reference());
             let base = images.disk_path(&image.distro, &image.version, platform.arch);
-            vm::create(paths, platform, &qemu, &user, &image, &base)?
+            let vm = vm::create(paths, platform, &qemu, &user, &image, &base)?;
+            timing::mark("create VM");
+            (qemu, vm)
         }
     };
     let booted = boot(paths, platform, &qemu, &mut vm)?;
     Ok((vm, Some(booted)))
+}
+
+/// QEMU for this run, installed if need be, able to accelerate.
+fn qemu_ready(paths: &Paths, platform: Platform) -> Result<Qemu> {
+    let qemu = prepare_qemu(paths, platform)?;
+    qemu.require_accel(platform.accel())?;
+    Ok(qemu)
 }
 
 pub(crate) fn free_port() -> Result<u16> {
@@ -527,6 +559,7 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
         vfs_socket = socket;
         Some(vfs_socket.as_path())
     };
+    timing::mark("start virtiofs");
     let mut audio = qemu.audio(platform.os);
     let mut gpu = qemu.gpu(platform.os);
 
@@ -578,6 +611,7 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
         platform.accel().name().to_uppercase()
     );
     let mut child = qemu::spawn(qemu, &args, &vm.dir, &vm.qemu_log())?;
+    timing::mark("spawn qemu");
 
     vm.state.pid = Some(child.id());
     vm.state.ssh_port = ssh_port;
@@ -588,7 +622,12 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
 
     let ssh = Ssh::for_vm(vm)?;
     eprintln!("Waiting for {name} to boot...");
-    let mut polls = 0u32;
+    let mut last_panic_check = Instant::now();
+    let mut last_blind_login: Option<Instant> = None;
+    let mut qmp_seen = !timing::enabled();
+    let mut port_seen = false;
+    let quick_ready: Option<i32>;
+    let mut watch = ssh::BannerWatch::new(ssh_port);
     loop {
         if let Some(status) = child.try_wait()? {
             // WHPX refused the CPU model: start again with the other profile,
@@ -657,21 +696,63 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
         }
         // A guest that has panicked will never answer SSH: fail now, not at the
         // timeout. Every few seconds only: the console log can be large.
-        polls += 1;
-        if polls.is_multiple_of(5)
-            && let Some(panic) = guest_panic(&vm.console_log())
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            endpoint.cleanup();
-            vm.mark_stopped()?;
-            bail!(
-                "the guest kernel panicked during boot ({panic}); see {}",
-                vm.console_log().display()
-            );
+        if last_panic_check.elapsed() >= PANIC_CHECK_EVERY {
+            last_panic_check = Instant::now();
+            if let Some(panic) = guest_panic(&vm.console_log()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                endpoint.cleanup();
+                vm.mark_stopped()?;
+                bail!(
+                    "the guest kernel panicked during boot ({panic}); see {}",
+                    vm.console_log().display()
+                );
+            }
         }
-        let last_ssh_error = match ssh.probe_detail() {
-            Ok(()) => break,
+        if !qmp_seen && endpoint.is_up() {
+            qmp_seen = true;
+            timing::mark("QMP up");
+        }
+        // Look for sshd's banner without a process (QEMU listens from the
+        // start, so a bare connection says nothing); log in once it answers.
+        let banner = port_seen || watch.ready();
+        if banner && !port_seen {
+            port_seen = true;
+            timing::mark("ssh port open");
+        }
+        let next = ssh::next_step(
+            banner,
+            started.elapsed(),
+            last_blind_login.map(|t| t.elapsed()),
+        );
+        if next == ssh::Next::Wait {
+            if started.elapsed() > BOOT_TIMEOUT {
+                bail!(
+                    "{name} is running but its SSH server did not answer within {}s; see {}",
+                    BOOT_TIMEOUT.as_secs(),
+                    vm.console_log().display()
+                );
+            }
+            std::thread::sleep(ssh::PORT_POLL);
+            continue;
+        }
+        if !banner {
+            last_blind_login = Some(Instant::now());
+        }
+        // Log in until the guest lets us (its user may not exist yet). On a later
+        // boot the same login can check readiness too, if cloud-init is off.
+        let probed = if first_boot {
+            ssh.probe_detail().map(|()| None)
+        } else {
+            ssh.probe_command(&quick_ready_command(&vm.state))
+                .map(|code| (code != QUICK_READY_NOT_APPLICABLE).then_some(code))
+        };
+        let last_ssh_error = match probed {
+            Ok(code) => {
+                timing::mark("ssh command ok");
+                quick_ready = code;
+                break;
+            }
             Err(e) => e,
         };
         if started.elapsed() > BOOT_TIMEOUT {
@@ -681,7 +762,11 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
                 vm.console_log().display()
             );
         }
-        std::thread::sleep(Duration::from_secs(1));
+        if banner {
+            std::thread::sleep(ssh::LOGIN_RETRY);
+        } else {
+            std::thread::sleep(ssh::PORT_POLL);
+        }
     }
 
     // An explicit profile says nothing about this VM.
@@ -697,19 +782,29 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
     if first_boot {
         eprintln!("First boot: installing packages and configuring the guest...");
     }
-    let _ = ssh.run_quiet("sudo -n timeout 300 cloud-init status --wait");
+    // One login for the wait and the share check, unless the share is migrated.
+    let migrate = needs_home_migration(&vm.state);
+    let mounted = if migrate {
+        let _ = ssh.run_quiet(CLOUD_INIT_WAIT);
+        None
+    } else if quick_ready.is_some() {
+        quick_ready
+    } else {
+        Some(ssh.run_quiet(&ready_command(&vm.state))?)
+    };
     vm.state.booted_before = true;
     vm.save()?;
     // A VM made when 9p was offered has a 9p line in its fstab: it was just
     // started with a virtio-fs device instead, so switch the line over.
-    if needs_home_migration(&vm.state)
-        && let Err(e) = migrate_home(vm, &ssh)
-    {
+    if migrate && let Err(e) = migrate_home(vm, &ssh) {
         eprintln!("warning: could not switch the shared home to virtio-fs: {e:#}");
     }
     if let Some(path) = vm.state.shared_home_path() {
-        let probe = format!("mountpoint -q {}", sh_quote(path));
-        if ssh.run_quiet(&probe)? != 0 {
+        let code = match mounted {
+            Some(code) => code,
+            None => ssh.run_quiet(&mount_check(path))?,
+        };
+        if code != 0 {
             eprintln!(
                 "warning: the host home is not mounted at {path} in the guest; the guest kernel \
                  may lack virtio-fs support (see {})",
@@ -723,6 +818,31 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
         elapsed: started.elapsed(),
         gpu,
     })
+}
+
+/// [`quick_ready_command`]'s status for a guest with cloud-init still on.
+const QUICK_READY_NOT_APPLICABLE: i32 = 99;
+
+/// The check of [`ready_command`] without the cloud-init wait, if cloud-init is off.
+fn quick_ready_command(state: &vm::VmState) -> String {
+    let check = match state.shared_home_path() {
+        Some(path) => mount_check(path),
+        None => "true".to_string(),
+    };
+    format!("[ -e /etc/cloud/cloud-init.disabled ] || exit {QUICK_READY_NOT_APPLICABLE}; {check}")
+}
+
+fn mount_check(path: &str) -> String {
+    format!("mountpoint -q {}", sh_quote(path))
+}
+
+/// Wait for cloud-init (its result does not matter), then check the shared home;
+/// the status is the check's.
+fn ready_command(state: &vm::VmState) -> String {
+    match state.shared_home_path() {
+        Some(path) => format!("{CLOUD_INIT_WAIT}; {}", mount_check(path)),
+        None => CLOUD_INIT_WAIT.to_string(),
+    }
 }
 
 /// Whether the guest still mounts the shared home with 9p, which vmmbox no
@@ -994,6 +1114,7 @@ pub fn run(r: &ImageRef, command: &[String], mode: GuiMode, x11: bool) -> Result
 
     let remote = remote_command(cwd.as_deref(), command);
     let code = ssh.run_interactive(&remote, tty)?;
+    timing::mark("command finished");
     // The command failed and this host can't show windows: if it was a GUI app,
     // say why it did not open.
     if code != 0
@@ -1034,7 +1155,7 @@ fn await_ssh(ssh: &Ssh, vm: &Vm, limit: u64) -> Result<()> {
                 vm.console_log().display()
             );
         }
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(ssh::LOGIN_RETRY);
     }
     Ok(())
 }
@@ -1317,7 +1438,7 @@ mod tests {
         let image = fake_image(&paths, "ubuntu", "24.04", 7000);
         let other_version = fake_image(&paths, "ubuntu", "26.04", 10);
         let other_distro = fake_image(&paths, "debian", "13", 10);
-        // A VM made from the image has its own copy of the disk.
+        // A VM with its own disk copy does not hold the image.
         let vm = fake_vm(&paths, "ubuntu", "24.04", 20, None);
 
         let freed = remove_image(&paths, &rref("ubuntu:24.04"), Arch::Aarch64).unwrap();
@@ -1330,6 +1451,87 @@ mod tests {
         assert!(!paths.images().join("ubuntu/24.04").exists());
         assert!(paths.images().join("ubuntu/26.04").is_dir());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An overlay VM on the (aarch64) image `ubuntu:24.04`, and the image.
+    fn overlay_vm(paths: &Paths) -> (PathBuf, PathBuf) {
+        let image = fake_image(paths, "ubuntu", "24.04", 100);
+        let dir = paths.vm_dir("ubuntu");
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = VmState {
+            version: "24.04".into(),
+            overlay: true,
+            ..crate::testutil::vm_state("ubuntu")
+        };
+        std::fs::write(dir.join("vm.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+        std::fs::write(dir.join("disk.qcow2"), vec![0u8; 7]).unwrap();
+        (image, dir)
+    }
+
+    #[test]
+    fn rmi_of_an_image_under_a_vm_refuses_and_keeps_everything() {
+        let (paths, root) = scratch("rmi-busy");
+        let (image, vm) = overlay_vm(&paths);
+        let err = remove_image(&paths, &rref("ubuntu:24.04"), Arch::Aarch64)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("base of the VM 'ubuntu'"), "{err}");
+        assert!(err.contains("vmmbox rm ubuntu"), "{err}");
+        assert!(image.join("disk.qcow2").is_file() && image.join("meta.json").is_file());
+        assert!(vm.join("vm.json").is_file());
+
+        // Removing the VM never touches the image; then the image can go.
+        remove_vm(&paths, &rref("ubuntu"), false).unwrap();
+        assert!(!vm.exists());
+        assert!(image.join("disk.qcow2").is_file() && image.join("meta.json").is_file());
+        let freed = remove_image(&paths, &rref("ubuntu:24.04"), Arch::Aarch64).unwrap();
+        assert!(freed >= 100, "freed {freed}");
+        assert!(!image.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_the_image_under_the_vm_is_held() {
+        let (paths, root) = scratch("rmi-other");
+        overlay_vm(&paths);
+        let other = fake_image(&paths, "ubuntu", "26.04", 10);
+        // Another version, or another architecture, is not under the VM.
+        assert!(remove_image(&paths, &rref("ubuntu:26.04"), Arch::Aarch64).is_ok());
+        assert!(!other.exists());
+        assert!(remove_image(&paths, &rref("ubuntu:24.04"), Arch::X86_64).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_wait_after_login_checks_the_share_in_the_same_login() {
+        let mut s = crate::testutil::vm_state("ubuntu");
+        s.home_shared = true;
+        s.host_home = "/home/it's me".into();
+        assert_eq!(
+            ready_command(&s),
+            "[ -e /etc/cloud/cloud-init.disabled ] || sudo -n timeout 300 cloud-init status --wait; mountpoint -q '/home/it'\\''s me'"
+        );
+        s.home_shared = false;
+        assert_eq!(
+            ready_command(&s),
+            "[ -e /etc/cloud/cloud-init.disabled ] || sudo -n timeout 300 cloud-init status --wait"
+        );
+    }
+
+    #[test]
+    fn a_later_boot_asks_the_readiness_in_the_login_that_proves_ssh_works() {
+        let mut s = crate::testutil::vm_state("ubuntu");
+        s.home_shared = true;
+        s.host_home = "/home/it's me".into();
+        assert_eq!(
+            quick_ready_command(&s),
+            "[ -e /etc/cloud/cloud-init.disabled ] || exit 99; mountpoint -q '/home/it'\\''s me'"
+        );
+        s.home_shared = false;
+        assert_eq!(
+            quick_ready_command(&s),
+            "[ -e /etc/cloud/cloud-init.disabled ] || exit 99; true"
+        );
     }
 
     #[test]

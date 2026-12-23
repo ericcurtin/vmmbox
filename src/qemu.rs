@@ -266,7 +266,7 @@ pub struct Firmware {
 }
 
 impl Qemu {
-    fn new(system: PathBuf, img: PathBuf, path_dir: Option<PathBuf>) -> Self {
+    pub(crate) fn new(system: PathBuf, img: PathBuf, path_dir: Option<PathBuf>) -> Self {
         Self {
             system,
             img,
@@ -499,15 +499,19 @@ impl Qemu {
         )
     }
 
-    /// A qcow2 overlay at `dest` on the raw image `backing` (its absolute path is
-    /// recorded in the overlay): the guest's writes go to the overlay and the image
-    /// stays as it was downloaded.
-    pub fn create_overlay(&self, backing: &Path, dest: &Path) -> Result<()> {
+    /// Make `disk`, a qcow2 holding only what the guest writes, on `backing` (a
+    /// `format` image, never written; a relative path is relative to `disk`'s
+    /// directory). `bytes` is the virtual size, the backing image's if `None`.
+    pub fn create_overlay(
+        &self,
+        backing: &Path,
+        format: &str,
+        disk: &Path,
+        bytes: Option<u64>,
+    ) -> Result<()> {
         let out = self
             .command(&self.img)
-            .args(["create", "-q", "-f", "qcow2", "-F", "raw", "-b"])
-            .arg(backing)
-            .arg(dest)
+            .args(overlay_args(backing, format, disk, bytes))
             .output()
             .context("running qemu-img")?;
         if !out.status.success() {
@@ -537,6 +541,21 @@ impl Qemu {
         }
         Ok(())
     }
+}
+
+/// The `qemu-img` arguments that make a qcow2 overlay of `bytes` on `backing`.
+fn overlay_args(
+    backing: &Path,
+    format: &str,
+    disk: &Path,
+    bytes: Option<u64>,
+) -> Vec<std::ffi::OsString> {
+    let mut a: Vec<std::ffi::OsString> = ["create", "-q", "-f", "qcow2", "-b"]
+        .map(Into::into)
+        .to_vec();
+    a.extend([backing.into(), "-F".into(), format.into(), disk.into()]);
+    a.extend(bytes.map(|b| b.to_string().into()));
+    a
 }
 
 /// Copy a UEFI variable-store template, padding it to the 64 MiB flash size
@@ -844,6 +863,89 @@ pub fn spawn_with_env(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_overlay_is_a_qcow2_on_a_qcow2_of_the_size_asked() {
+        let args: Vec<String> = overlay_args(
+            Path::new("../../images/ubuntu/24.04/x86_64/disk.qcow2"),
+            "qcow2",
+            Path::new("/data/vms/.ubuntu.creating/disk.qcow2"),
+            Some(549755813888),
+        )
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(
+            args,
+            [
+                "create",
+                "-q",
+                "-f",
+                "qcow2",
+                "-b",
+                "../../images/ubuntu/24.04/x86_64/disk.qcow2",
+                "-F",
+                "qcow2",
+                "/data/vms/.ubuntu.creating/disk.qcow2",
+                "549755813888"
+            ]
+        );
+    }
+
+    /// With a real `qemu-img` (skipped without one): size, backing path, and the
+    /// backing file untouched.
+    #[test]
+    fn a_real_overlay_has_the_size_and_the_backing_file() {
+        let Some(img) = find_binary("qemu-img", &[], &[]) else {
+            eprintln!("qemu-img not installed; skipping");
+            return;
+        };
+        let root = crate::testutil::temp_dir("overlay-real");
+        let (images, vms) = (root.join("images/d/1/x86_64"), root.join("vms/.d.creating"));
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::create_dir_all(&vms).unwrap();
+        let base = images.join("disk.qcow2");
+        let made = Command::new(&img)
+            .args(["create", "-q", "-f", "qcow2"])
+            .arg(&base)
+            .arg("8M")
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let before = std::fs::read(&base).unwrap();
+
+        let qemu = Qemu::new(PathBuf::from("qemu"), img.clone(), None);
+        let disk = vms.join("disk.qcow2");
+        qemu.create_overlay(
+            Path::new("../../images/d/1/x86_64/disk.qcow2"),
+            "qcow2",
+            &disk,
+            Some(64 << 20),
+        )
+        .unwrap();
+        let info = Command::new(&img)
+            .args(["info", "--output=json"])
+            .arg(&disk)
+            .output()
+            .unwrap();
+        let info: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
+        assert_eq!(info["virtual-size"], 64 << 20);
+        assert_eq!(info["format"], "qcow2");
+        assert_eq!(
+            info["backing-filename"],
+            "../../images/d/1/x86_64/disk.qcow2"
+        );
+        assert!(std::fs::metadata(&disk).unwrap().len() < 1 << 20);
+        assert_eq!(std::fs::read(&base).unwrap(), before);
+
+        // A missing backing file is an error.
+        let bad = vms.join("bad.qcow2");
+        assert!(
+            qemu.create_overlay(Path::new("../../nope.qcow2"), "qcow2", &bad, Some(64 << 20))
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     const WINDOWS_X86: Platform = Platform {
         os: Os::Windows,
@@ -1444,7 +1546,7 @@ mod locate_tests {
         let rel = PathBuf::from(format!("vmmbox-qemu-rel-{}", std::process::id()));
         std::fs::create_dir_all(&rel).unwrap();
         let name = "vmmbox-test-relative-qemu".to_string();
-        crate::testutil::write_script(&rel, &name, "echo started");
+        crate::testutil::write_ready_script(&rel, &name, "echo started");
         let found = find_first(std::slice::from_ref(&name), std::slice::from_ref(&rel), &[]);
 
         let vm_dir = crate::testutil::temp_dir("qemu-rel-vm");

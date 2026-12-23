@@ -10,9 +10,10 @@ use crate::fsd;
 use crate::paths::Paths;
 use crate::proc;
 use crate::qmp::Endpoint;
+use crate::util::open_lock_file;
 use crate::vm::{self, Vm};
 use anyhow::{Context, Result, bail};
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -94,13 +95,7 @@ impl StopLock {
     /// whether it had to wait.
     pub fn acquire(dir: &Path, name: &str, wait: Duration, poll: Duration) -> Result<(Self, bool)> {
         let path = dir.join("stop.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| format!("opening {}", path.display()))?;
+        let file = open_lock_file(&path)?;
         let until = Instant::now() + wait;
         let mut waited = false;
         loop {

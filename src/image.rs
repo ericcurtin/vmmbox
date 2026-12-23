@@ -5,11 +5,12 @@ use crate::distro::Distro;
 use crate::host::Arch;
 use crate::http::Http;
 use crate::paths::Paths;
-use crate::util::{dir_size, format_bytes, now_secs};
+use crate::util::{dir_size, format_bytes, now_secs, open_lock_file};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImageMeta {
@@ -104,9 +105,17 @@ impl<'a> Images<'a> {
             return Ok(Pulled::UpToDate(local));
         }
 
+        // Fail early; checked again under the lock after the download.
+        self.refuse_if_in_use(distro.name, version, arch, "replaced")?;
+
         let dir = self.dir(distro.name, version, arch);
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let part = dir.join("disk.qcow2.part");
+        remove_stale_staging(&dir);
+        // Unique per pull, so no pull writes into an installed image.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let part = dir.join(format!("disk.qcow2.part.{}-{nanos}", std::process::id()));
 
         let result = (|| -> Result<ImageMeta> {
             let dl = http.download(&source.url, &part, source.checksum_algo, &reference)?;
@@ -118,6 +127,8 @@ impl<'a> Images<'a> {
                 );
             }
             verify_qcow2(&part)?;
+            let _lock = lock(self.paths)?;
+            self.refuse_if_in_use(distro.name, version, arch, "replaced")?;
             std::fs::rename(&part, dir.join("disk.qcow2"))
                 .context("installing downloaded image")?;
             let meta = ImageMeta {
@@ -144,14 +155,26 @@ impl<'a> Images<'a> {
         }
     }
 
+    /// An overlay VM reads from the image, so it must not change under it.
+    fn refuse_if_in_use(&self, distro: &str, version: &str, arch: Arch, verb: &str) -> Result<()> {
+        if let Some(vm) = crate::vm::using_image(self.paths, distro, version, arch)? {
+            bail!(
+                "{distro}:{version} is the base of the VM '{vm}' and cannot be {verb} while \
+                 that VM exists; remove the VM first with `vmmbox rm {vm}`"
+            );
+        }
+        Ok(())
+    }
+
     /// Delete the pulled image and return the bytes freed, or `None` if there
-    /// is no such image. Virtual machines are unaffected: each has its own copy
-    /// of the disk.
+    /// is no such image. Refuses while an overlay VM stands on it.
     ///
     /// A partly downloaded image is removed too. Every directory on the way
     /// down from the store must be a real one, so that a symlink cannot lead
     /// the delete somewhere else.
     pub fn remove(&self, distro: &str, version: &str, arch: Arch) -> Result<Option<u64>> {
+        let _lock = lock(self.paths)?;
+        self.refuse_if_in_use(distro, version, arch, "removed")?;
         let mut dir = self.paths.images();
         for part in [distro, version, arch.as_str()] {
             dir.push(part);
@@ -185,13 +208,17 @@ impl<'a> Images<'a> {
         if let Some(meta) = self.find(distro.name, version, arch) {
             return Ok(meta);
         }
-        eprintln!(
+        crate::http::note(&format!(
             "Image {}:{version} not found locally, pulling it",
             distro.name
-        );
+        ));
         match self.pull(http, distro, version, arch)? {
             Pulled::Downloaded(m) | Pulled::UpToDate(m) => {
-                eprintln!("Pulled {} ({})", m.reference(), format_bytes(m.size));
+                crate::http::note(&format!(
+                    "Pulled {} ({})",
+                    m.reference(),
+                    format_bytes(m.size)
+                ));
                 Ok(m)
             }
         }
@@ -206,6 +233,18 @@ fn has_payload(dir: &Path, meta: &ImageMeta) -> bool {
     } else {
         dir.join("disk.qcow2").is_file()
     }
+}
+
+/// Exclusive lock on the image store, held while an image is replaced or
+/// removed and while a VM is made from one.
+pub fn lock(paths: &Paths) -> Result<std::fs::File> {
+    std::fs::create_dir_all(paths.root())
+        .with_context(|| format!("creating {}", paths.root().display()))?;
+    let path = paths.root().join("images.lock");
+    let file = open_lock_file(&path)?;
+    file.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
+    Ok(file)
 }
 
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
@@ -241,9 +280,88 @@ fn verify_qcow2(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A staging file untouched this long is taken as abandoned.
+const STALE_STAGING: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Delete staging files in `dir` that an interrupted pull left behind.
+fn remove_stale_staging(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("disk.qcow2.part")
+        {
+            continue;
+        }
+        let idle = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok());
+        if idle.is_some_and(|idle| idle > STALE_STAGING) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The virtual size in `path`'s qcow2 header.
+pub fn qcow2_virtual_size(path: &Path) -> Option<u64> {
+    let mut header = [0u8; 32];
+    std::fs::File::open(path)
+        .ok()?
+        .read_exact(&mut header)
+        .ok()?;
+    (&header[..4] == b"QFI\xfb").then(|| u64::from_be_bytes(header[24..32].try_into().unwrap()))
+}
+
+/// Whether `path` starts with the qcow2 magic.
+pub fn is_qcow2(path: &Path) -> bool {
+    verify_qcow2(path).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_idle_staging_files_are_removed() {
+        let dir = crate::testutil::temp_dir("stale");
+        let old = dir.join("disk.qcow2.part.1-2");
+        let fresh = dir.join("disk.qcow2.part.3-4");
+        let installed = dir.join("disk.qcow2");
+        for f in [&old, &fresh, &installed] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let long_ago = std::time::SystemTime::now() - STALE_STAGING - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        remove_stale_staging(&dir);
+        assert!(!old.exists());
+        assert!(fresh.exists());
+        assert!(installed.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn qcow2_virtual_size_is_read_from_the_header() {
+        let dir = crate::testutil::temp_dir("vsize");
+        let mut header = b"QFI\xfb".to_vec();
+        header.resize(24, 0);
+        header.extend_from_slice(&(5u64 << 30).to_be_bytes());
+        let img = dir.join("img");
+        std::fs::write(&img, &header).unwrap();
+        assert_eq!(qcow2_virtual_size(&img), Some(5 << 30));
+        std::fs::write(&img, b"QFI\xfb short").unwrap();
+        assert_eq!(qcow2_virtual_size(&img), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn qcow2_magic() {
@@ -259,5 +377,20 @@ mod tests {
         std::fs::write(&short, b"QF").unwrap();
         assert!(verify_qcow2(&short).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_store_lock_is_exclusive_until_dropped() {
+        let root = crate::testutil::temp_dir("store-lock");
+        let paths = Paths::with_root(root.clone());
+        let held = lock(&paths).unwrap();
+        let other = open_lock_file(&root.join("images.lock")).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        assert!(other.try_lock().is_ok());
+        let _ = std::fs::remove_dir_all(root);
     }
 }
