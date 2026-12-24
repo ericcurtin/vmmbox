@@ -1584,6 +1584,23 @@ mod tests {
     }
 
     #[test]
+    fn rmi_removes_an_image_whose_variant_is_no_longer_offered() {
+        let (paths, root) = scratch("rmi-dropped");
+        let image = fake_image(&paths, "agenticlinux", "dropped-kde", 10);
+        let r = ImageRef::existing("agenticlinux:dropped-kde").unwrap();
+        remove_image(&paths, &r, Arch::Aarch64).unwrap();
+        assert!(!image.exists());
+        // no way out of the store, and no alias of another directory
+        for bad in ["..", ".", "", "a/b", "a\\b", "C:", "BASE", "base."] {
+            assert!(
+                ImageRef::existing(&format!("agenticlinux:{bad}")).is_err(),
+                "{bad:?}"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn rmi_removes_a_partial_download() {
         let (paths, root) = scratch("rmi-partial");
         let dir = paths.image_dir("ubuntu", "24.04", "aarch64");

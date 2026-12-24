@@ -29,7 +29,7 @@ background (`journalctl -fu agenticlinux-stage` in the VM). Once `bootc status`
 shows it staged, `vmmbox stop agenticlinux` and run it again.
 
 AgenticLinux variants: `base`, `desktop` (small, headless), `kde`, `gnome`, `sway`, `cosmic`, `xfce`, `budgie`,
-`fedora44-<variant>` (base, kde, gnome, sway, cosmic, xfce, budgie) and `centos-<variant>` (base, kde, gnome).
+and `centos-<variant>` (base, kde, gnome).
 Each is a cloud-init qcow2 in the AgenticLinux releases, `agenticlinux-<variant>-<arch>.qcow2` with a
 `.sha256` beside it.
 
@@ -102,6 +102,13 @@ vmmbox stop android                    # also: ls, images, rm, rmi
 - **Graphics.** The image only knows Google's gfxstream, which renders on the host. vmmbox's QEMU bundle (revision 4 and later) is built with rutabaga_gfx and gfxstream (`virtio-gpu-rutabaga`) and carries SwiftShader, a software Vulkan driver, and the Vulkan loader. The OpenGL ES side uses the host's `libEGL.so.1` and `libGLESv2.so.2` (Mesa: `libegl1 libgles2` on Debian and Ubuntu, `mesa-libEGL mesa-libGLES` on Fedora). **No GPU, display or window system is needed**: on a headless host vmmbox selects Mesa's surfaceless EGL and its software rasteriser. Without libEGL/libGLESv2 the renderer does not start and `vmmbox run android` says what to install. `VMMBOX_ANDROID_RENDER=host` uses the host's own GPU drivers instead (proprietary drivers have crashed gfxstream; the default does not depend on the GPU).
 - **Network.** The guest has QEMU's user-mode (slirp) network on `eth0` and Android's own connectivity service manages it: `dumpsys connectivity` shows an active default network (Ethernet, validated against Google's connectivity check when the host has internet), and apps get outbound IPv4 TCP and UDP to the internet, DNS from QEMU's resolver at `10.0.2.3`, and the host at `10.0.2.2` (a server listening on the host's loopback is `10.0.2.2:<port>` in the guest). Nothing reaches the guest from outside except the one adb forward on `127.0.0.1`. There is no IPv6 to the internet, no Wi-Fi (`wlan0` has no carrier: Google's emulator provides the access point on the host, upstream QEMU does not) and no cellular (no modem simulator). Android still stops an app that is not running, or is cached, from using the network (its background firewall); that is Android's policy, not a missing network.
 - **What vmmbox does to the running guest.** The image is built for Google's emulator, which supplies goldfish pipes and a network behind Android's connectivity service. Upstream QEMU has neither, so after each boot vmmbox types a few commands into the guest's own shell (virtio-console `hvc0`). For the network: the image ships the Ethernet service switched off (no `android.hardware.ethernet` feature) and, for the emulator, an overlay that makes `eth0` a *restricted* network that no app may use, so vmmbox bind-mounts over the vendor's feature file a copy with that feature added and over the overlay an empty file, before the framework starts; Android then runs DHCP on `eth0` against QEMU and makes it the default network. It also gives `eth0` the user-mode network's address plus a routing rule so that adb answers while the framework starts. For sensors: it bind-mounts an empty `hals.conf` over the sensors HAL's, so the framework does not wait for ever for a sensors service (the guest then has no sensors). Nothing on the image is changed.
+
+## Serial console
+
+On macOS and Linux the guest's serial console is also a Unix socket, `<name>.tty` in `$XDG_RUNTIME_DIR/vmmbox`
+(`/tmp/vmmbox-<uid>` without it), for a guest that does not answer SSH: `socat -,raw,echo=0 UNIX-CONNECT:<socket>`.
+The default account has no password to log in with there, and Android guests do not have this socket.
+What the guest prints is still logged to the VM's `console.log`.
 
 ## Power off
 

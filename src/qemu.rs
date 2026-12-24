@@ -860,10 +860,16 @@ pub fn build_args(l: &Launch) -> Result<Vec<String>> {
         a.kv("-device", device);
     }
 
-    a.kv(
-        "-chardev",
-        format!("file,id=console,path={}", path(l.console_log)),
-    );
+    // Logged either way; as a socket it can also be typed into.
+    let console = match l.qmp.console() {
+        Some(socket) => format!(
+            "socket,id=console,path={},server=on,wait=off,logfile={},logappend=off",
+            path(&socket),
+            path(l.console_log)
+        ),
+        None => format!("file,id=console,path={}", path(l.console_log)),
+    };
+    a.kv("-chardev", console);
     a.kv("-serial", "chardev:console".into());
 
     // The control channel, where there is one (not on Windows: see qmp.rs).
@@ -1076,6 +1082,31 @@ mod tests {
     #[cfg(unix)]
     fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
         args.windows(2).any(|w| w[0] == flag && w[1] == value)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_serial_console_is_a_logged_socket_beside_the_control_one() {
+        let ep = Endpoint::Unix("/tmp/vmmbox-501/ubuntu.sock".into());
+        let platform = Platform {
+            os: Os::Linux,
+            arch: Arch::Aarch64,
+        };
+        let args = build_args(&launch(platform, &ep, None)).unwrap();
+        assert!(has_pair(
+            &args,
+            "-chardev",
+            "socket,id=console,path=/tmp/vmmbox-501/ubuntu.tty,server=on,wait=off,\
+             logfile=/data/vms/ubuntu/console.log,logappend=off"
+        ));
+        assert!(has_pair(&args, "-serial", "chardev:console"));
+
+        let args = build_args(&launch(platform, &Endpoint::Unavailable, None)).unwrap();
+        assert!(has_pair(
+            &args,
+            "-chardev",
+            "file,id=console,path=/data/vms/ubuntu/console.log"
+        ));
     }
 
     #[cfg(unix)]

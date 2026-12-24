@@ -100,13 +100,6 @@ const AGENTICLINUX_VARIANTS: &[&str] = &[
     "cosmic",
     "xfce",
     "budgie",
-    "fedora44-base",
-    "fedora44-kde",
-    "fedora44-gnome",
-    "fedora44-sway",
-    "fedora44-cosmic",
-    "fedora44-xfce",
-    "fedora44-budgie",
     "centos-base",
     "centos-kde",
     "centos-gnome",
@@ -141,6 +134,25 @@ impl FromStr for ImageRef {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s, Family::validate_version)
+    }
+}
+
+impl ImageRef {
+    /// For an image or VM already here, whose version may no longer be offered.
+    /// It names a directory, so no capitals or final dot: aliases on macOS or
+    /// Windows would slip past the check for a VM on the image.
+    pub fn existing(s: &str) -> Result<Self> {
+        Self::parse(s, |_, v| {
+            let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_.".contains(c);
+            if v.starts_with('.') || v.ends_with('.') || !v.chars().all(plain) {
+                bail!("invalid version '{v}'");
+            }
+            Ok(())
+        })
+    }
+
+    fn parse(s: &str, validate: impl Fn(Family, &str) -> Result<()>) -> Result<Self> {
         let (name, version) = match s.split_once(':') {
             Some((n, v)) => (n, Some(v)),
             None => (s, None),
@@ -150,16 +162,14 @@ impl FromStr for ImageRef {
         let version = match version {
             Some("") => bail!("empty version in '{s}'"),
             Some(v) => {
-                distro.family.validate_version(v)?;
+                validate(distro.family, v)?;
                 Some(v.to_string())
             }
             None => None,
         };
         Ok(Self { distro, version })
     }
-}
 
-impl ImageRef {
     pub fn version_or_default(&self) -> String {
         self.version
             .clone()
@@ -592,7 +602,7 @@ mod tests {
         let r = parse("agenticlinux").unwrap();
         assert_eq!(r.distro.family, Family::AgenticLinux);
         assert_eq!(r.version_or_default(), "base");
-        for v in ["kde", "fedora44-gnome", "centos-base"] {
+        for v in ["kde", "gnome", "centos-base"] {
             let r = parse(&format!("agenticlinux:{v}")).unwrap();
             assert_eq!(r.version.as_deref(), Some(v));
         }
@@ -608,7 +618,7 @@ mod tests {
             parse("agenticlinux:nope")
                 .unwrap_err()
                 .to_string()
-                .contains("fedora44-kde")
+                .contains("centos-kde")
         );
     }
 
@@ -621,8 +631,8 @@ mod tests {
         );
         assert_eq!(s.checksum_url, format!("{}.sha256", s.url));
         assert_eq!(s.file_name, "agenticlinux-kde-x86_64.qcow2");
-        let s = agenticlinux_source_at(AGENTICLINUX_RELEASES, "fedora44-base", Arch::Aarch64);
-        assert!(s.url.ends_with("/agenticlinux-fedora44-base-aarch64.qcow2"));
+        let s = agenticlinux_source_at(AGENTICLINUX_RELEASES, "centos-base", Arch::Aarch64);
+        assert!(s.url.ends_with("/agenticlinux-centos-base-aarch64.qcow2"));
         // The release's `.sha256` is `sha256sum`'s output: hash, two spaces, name.
         let line = format!("{}  {}\n", "a".repeat(64), s.file_name);
         assert_eq!(
