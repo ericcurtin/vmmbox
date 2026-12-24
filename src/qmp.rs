@@ -56,11 +56,23 @@ impl Endpoint {
         }
     }
 
-    /// Remove any stale socket left by a previous crashed run.
+    /// The serial console's socket.
+    pub fn console(&self) -> Option<std::path::PathBuf> {
+        match self {
+            #[cfg(unix)]
+            Endpoint::Unix(p) => Some(p.with_extension("tty")),
+            Endpoint::Unavailable => None,
+        }
+    }
+
+    /// Remove any stale sockets left by a previous crashed run.
     pub fn cleanup(&self) {
         #[cfg(unix)]
         if let Endpoint::Unix(p) = self {
             let _ = std::fs::remove_file(p);
+        }
+        if let Some(console) = self.console() {
+            let _ = std::fs::remove_file(console);
         }
     }
 

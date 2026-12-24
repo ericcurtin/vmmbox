@@ -47,6 +47,7 @@ enum Command {
     /// Shut a VM down
     Stop {
         /// Distro name of the VM
+        #[arg(value_parser = ImageRef::existing)]
         name: ImageRef,
     },
     /// Run a command in a VM as your user, in your current directory. The VM is
@@ -86,6 +87,7 @@ enum Command {
     /// Remove a pulled image (VMs made from it are unaffected)
     Rmi {
         /// Distro, optionally with a version: distro[:version]
+        #[arg(value_parser = ImageRef::existing)]
         image: ImageRef,
     },
     /// Remove a VM and its disk (the pulled image is kept; see `rmi`)
@@ -94,6 +96,7 @@ enum Command {
         #[arg(short, long)]
         force: bool,
         /// Distro name of the VM
+        #[arg(value_parser = ImageRef::existing)]
         name: ImageRef,
     },
     /// Install the QEMU that vmmbox ships, if there is one for this machine
@@ -319,5 +322,10 @@ mod tests {
             Command::Rmi { .. }
         ));
         assert!(matches!(parse(&["rmi", "fedora"]), Command::Rmi { .. }));
+        let old = "agenticlinux:dropped-kde";
+        assert!(matches!(parse(&["rmi", old]), Command::Rmi { .. }));
+        assert!(matches!(parse(&["rm", old]), Command::Rm { .. }));
+        assert!(matches!(parse(&["stop", old]), Command::Stop { .. }));
+        assert!(Cli::try_parse_from(["vmmbox", "pull", old]).is_err());
     }
 }

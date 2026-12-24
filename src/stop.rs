@@ -201,13 +201,14 @@ fn power_off(
     )
 }
 
-/// The control socket and the virtio-fs server's socket and pid file.
+/// The control and console sockets and the virtio-fs server's socket and pid file.
 #[cfg(unix)]
 fn leftover_files(paths: &Paths, name: &str, endpoint: &Endpoint) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if let Endpoint::Unix(p) = endpoint {
         files.push(p.clone());
     }
+    files.extend(endpoint.console());
     if let Ok(socket) = fsd::socket_path(paths, name) {
         let mut pid_file = socket.clone().into_os_string();
         pid_file.push(".pid");
@@ -731,7 +732,9 @@ mod tests {
         let mut fsd = run_script(&s, "virtiofsd", STAYS_UP);
         let mut vm = vm_with(&s, "dead", Some(pid), Some(fsd.id()));
         let sock = qmp_path("dead");
+        let console = sock.with_extension("tty");
         std::fs::write(&sock, b"").unwrap();
+        std::fs::write(&console, b"").unwrap();
         let asked = AtomicUsize::new(0);
         let request = asking(&asked, || {});
         let out = stop_vm(
@@ -748,7 +751,7 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 0);
         assert!(!fsd::is_running(fsd.id()));
         fsd.wait().unwrap();
-        assert!(!sock.exists());
+        assert!(!sock.exists() && !console.exists());
         assert_eq!(vm.state.pid, None);
         assert_eq!(vm.state.fsd_pid, None);
     }
