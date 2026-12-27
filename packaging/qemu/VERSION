@@ -10,8 +10,8 @@
 # qemu-tarballs.sha256), set BUNDLE_REV=1, tag qemu-<version>-r<rev> to publish,
 # then run pin.sh and commit src/qemu_pins.rs. A recipe-only change (build.sh and
 # friends) bumps BUNDLE_REV. Never reuse a tag that exists as a release (11.0.5
-# has r1 to r5; r4 adds rutabaga/gfxstream and SwiftShader on Linux; the next
-# free tag is qemu-11.0.5-r6).
+# has r1 to r5; r4 adds rutabaga/gfxstream and SwiftShader on Linux; r6, this
+# recipe, page-aligns SwiftShader's memory; the next free tag is qemu-11.0.5-r7).
 #
 # CI cannot start the aarch64 Linux machine (GitHub's Arm runners have no KVM), so
 # before pinning, run SMOKE_REQUIRE_START=1 packaging/qemu/smoke-test.sh --runtime-only <root>
@@ -22,7 +22,7 @@
 # smoke-test.sh cannot catch it: each bump, read vhost_user_set_vring_kick(), boot a Mac guest.
 QEMU_VERSION=11.0.5
 QEMU_URL=https://download.qemu.org/qemu-$QEMU_VERSION.tar.xz
-BUNDLE_REV=5
+BUNDLE_REV=6
 # Oldest macOS the macOS bundle runs on (the CI runner's); smoke-test.sh checks
 # nothing needs newer. vmmbox will not install the bundle on an older macOS.
 MIN_MACOS=15

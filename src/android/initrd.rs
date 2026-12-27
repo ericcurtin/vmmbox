@@ -119,6 +119,8 @@ pub fn params(p: &Params) -> Vec<(String, String)> {
         // gfxstream over virtio-gpu with minigbm; goldfish's pipe and address space do not exist.
         kv("androidboot.hardware.gltransport", "virtio-gpu-pipe"),
         kv("androidboot.hardware.gralloc", "minigbm"),
+        // Without it the Vulkan loader does not look for vulkan.ranchu.so.
+        kv("androidboot.hardware.vulkan", "ranchu"),
         kv("androidboot.opengles.version", &p.gles_version.to_string()),
         kv("androidboot.qemu.adb.pubkey", p.adb_pubkey),
     ]
@@ -229,6 +231,7 @@ mod tests {
                 "virtio-gpu-pipe"
             );
             assert_eq!(get(&p, "androidboot.hardware.gralloc"), "minigbm");
+            assert_eq!(get(&p, "androidboot.hardware.vulkan"), "ranchu");
             assert_eq!(get(&p, "androidboot.opengles.version"), "196609");
             assert_eq!(
                 get(&p, "androidboot.qemu.adb.pubkey"),
