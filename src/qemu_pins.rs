@@ -7,7 +7,7 @@
 /// Upstream QEMU version in the bundle, the same on every platform.
 pub const VERSION: &str = "11.0.5";
 /// Bundle revision: bumped when only the build recipe changes.
-pub const REV: u32 = 5;
+pub const REV: u32 = 6;
 /// The oldest macOS major version the macOS bundle runs on.
 pub const MIN_MACOS: u32 = 15;
 /// The oldest glibc (major, minor) the Linux bundles run on.
@@ -18,18 +18,18 @@ pub const MIN_GLIBC: (u32, u32) = (2, 35);
 pub const PINS: &[(&str, &str)] = &[
     (
         "aarch64-apple-darwin",
-        "c46b2ab0801a50e5697f956c7487a472d0b13e9f6f0ff761b97c85e1c1c6d3b9",
+        "5328be682c4d739b7e5ccebb6ef5e8d9eb64f651eed91d53ddfa20de7033b07d",
     ),
     (
         "x86_64-unknown-linux-musl",
-        "208e222879966efbdd4d54fdd8ac56b75c88b7c8a18e88dd7385ec48e084bebe",
+        "c453cca52a3d930c9e570a7fbe29eac616a5896284cd52e27f9e36330edf5221",
     ),
     (
         "aarch64-unknown-linux-musl",
-        "bbeb1e61ad96532eec981c690e5cf7033c30530b4eb0f5d64c8a8a254e069dfe",
+        "8f22fde5465d51d36e21a152f3d5b692a46f85a70ae0d8f591d1723c22c39cf6",
     ),
     (
         "x86_64-pc-windows-msvc",
-        "3e30a2fdd10f5859873744189a9235e4f6a00f34044d7e23b44216ba088e52b8",
+        "9b69d97b08fbfcb671fbb2dfb30d15ba614fb85a06675cbaf12ed82c8136c6f2",
     ),
 ];
