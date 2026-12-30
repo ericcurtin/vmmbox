@@ -169,7 +169,7 @@ windows)
 	;;
 esac
 if [ "$FLAVOUR" = linux ]; then
-	GFX_PREFIX="${GFX_PREFIX:-$WORK/gfx-prefix-r$BUNDLE_REV}"
+	GFX_PREFIX="$WORK/gfx-prefix-r$BUNDLE_REV"
 	if [ ! -f "$GFX_PREFIX/lib/pkgconfig/rutabaga_gfx_ffi.pc" ]; then
 		step "Building gfxstream, rutabaga_gfx and SwiftShader (gfx.sh)"
 		"$HERE/gfx.sh" "$GFX_PREFIX" --work "$WORK/gfx" --jobs "$JOBS"
