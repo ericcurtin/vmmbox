@@ -85,6 +85,21 @@ pub fn generate_keypair(dir: &Path) -> Result<String> {
 pub const PORT_POLL: Duration = Duration::from_millis(20);
 /// Wait between logins once sshd has answered but not let us in yet.
 pub const LOGIN_RETRY: Duration = Duration::from_millis(500);
+/// The same just after sshd's first answer: it is up a moment before pam_nologin
+/// lets anybody in.
+const LOGIN_RETRY_EARLY: Duration = Duration::from_millis(100);
+const LOGIN_RETRY_EARLY_FOR: Duration = Duration::from_secs(5);
+
+/// The wait before the next login, `up_for` after sshd first answered. Only an
+/// `exempt` VM gets the short one: four refused logins in a row make any other
+/// sshd 9.8+ shut us out for a while (PerSourcePenalties).
+pub fn login_retry(exempt: bool, up_for: Duration) -> Duration {
+    if exempt && up_for < LOGIN_RETRY_EARLY_FOR {
+        LOGIN_RETRY_EARLY
+    } else {
+        LOGIN_RETRY
+    }
+}
 
 /// How long an unanswered connection is kept, early in the boot and later.
 const RECYCLE_AFTER: Duration = Duration::from_millis(500);
@@ -162,6 +177,21 @@ impl BannerWatch {
             }
             Err(_) => false,
         }
+    }
+}
+
+/// Whether sshd on the forwarded `port` greets within `limit`.
+pub fn greets(port: u16, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    let mut watch = BannerWatch::new(port);
+    loop {
+        if watch.ready() {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(PORT_POLL);
     }
 }
 
@@ -902,6 +932,29 @@ mod tests {
         assert_eq!(next_step(false, s(40), Some(s(10))), Next::Login);
         // The poll is tight and the login retry is not.
         assert!(PORT_POLL <= Duration::from_millis(20) && LOGIN_RETRY > PORT_POLL);
+    }
+
+    #[test]
+    fn logins_are_retried_fast_only_at_first_and_only_where_sshd_exempts_us() {
+        let ms = Duration::from_millis;
+        assert_eq!(login_retry(true, ms(0)), ms(100));
+        assert_eq!(login_retry(true, ms(4900)), ms(100));
+        assert_eq!(login_retry(true, ms(5000)), ms(500));
+        assert_eq!(login_retry(false, ms(0)), ms(500));
+    }
+
+    #[test]
+    fn only_a_server_that_greets_counts_as_up() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accepted by the kernel, but silent: QEMU with no sshd behind it.
+        assert!(!greets(port, Duration::from_millis(100)));
+        std::thread::spawn(move || {
+            for mut conn in listener.incoming().flatten() {
+                let _ = conn.write_all(b"SSH-2.0-x\r\n");
+            }
+        });
+        assert!(greets(port, Duration::from_secs(30)));
     }
 
     #[test]

@@ -161,19 +161,23 @@ pub struct Audio {
     pub virtio: bool,
 }
 
-/// A paravirtual GPU backed by the host's real one (virtio-gpu with
-/// virglrenderer). Linux hosts only: elsewhere upstream QEMU cannot give a
-/// Linux guest an accelerated GPU.
+/// A paravirtual GPU: backed by the host's real one (virtio-gpu with
+/// virglrenderer; Linux hosts only, elsewhere upstream QEMU cannot give a
+/// Linux guest an accelerated GPU), or a plain display on any host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gpu {
-    /// The DRM render node QEMU draws on, e.g. `/dev/dri/renderD128`.
-    pub render_node: PathBuf,
+    /// The DRM render node QEMU draws on, e.g. `/dev/dri/renderD128`; `None`
+    /// for a plain, unaccelerated display.
+    pub render_node: Option<PathBuf>,
     /// Vulkan (Venus) as well as OpenGL (virgl).
     pub vulkan: bool,
 }
 
 impl Gpu {
     pub fn describe(&self) -> String {
+        let Some(node) = &self.render_node else {
+            return "2D display, not accelerated".into();
+        };
         format!(
             "{} via {}",
             if self.vulkan {
@@ -181,7 +185,7 @@ impl Gpu {
             } else {
                 "OpenGL"
             },
-            self.render_node.display()
+            node.display()
         )
     }
 }
@@ -189,6 +193,8 @@ impl Gpu {
 /// What the host and its QEMU can do for a GPU; see [`plan_gpu`].
 #[derive(Debug, Default)]
 struct GpuHost {
+    /// [`plain_gpu_device`] exists; only looked up for [`GpuMode::Plain`].
+    plain_device: bool,
     /// `virtio-gpu-gl-pci` exists (QEMU was built with virglrenderer).
     gl_device: bool,
     /// The `egl-headless` display exists.
@@ -213,13 +219,35 @@ enum GpuMode {
     Off,
     /// `opengl`: no Vulkan, e.g. if Venus misbehaves on this host.
     OpenGl,
+    /// `2d`: a plain display without acceleration, on any host.
+    Plain,
 }
 
 fn gpu_mode(value: Option<&str>) -> GpuMode {
     match value {
         Some("none") => GpuMode::Off,
         Some("opengl") => GpuMode::OpenGl,
+        Some("2d") => GpuMode::Plain,
         _ => GpuMode::Auto,
+    }
+}
+
+/// The warning for a `VMMBOX_GPU` that [`gpu_mode`] does not know.
+fn gpu_mode_warning(value: Option<&str>) -> Option<String> {
+    match value {
+        None | Some("" | "none" | "opengl" | "2d") => None,
+        Some(other) => Some(format!(
+            "warning: VMMBOX_GPU is '{other}', which is ignored; it can be one of: none, opengl, 2d"
+        )),
+    }
+}
+
+/// The unaccelerated GPU. On Arm not the PCI one: it is never the boot display
+/// there, and GDM waits 10 s for a better one before it shows a login screen.
+fn plain_gpu_device(arch: Arch) -> &'static str {
+    match arch {
+        Arch::Aarch64 => "virtio-gpu-device",
+        Arch::X86_64 => "virtio-gpu-pci",
     }
 }
 
@@ -240,7 +268,20 @@ fn parse_kernel(release: &str) -> Option<(u32, u32)> {
 ///
 /// A GPU QEMU cannot use is worse than none: without a usable render node QEMU
 /// refuses to start at all. So every requirement is checked up front.
-fn plan_gpu(os: Os, mode: GpuMode, host: &GpuHost) -> std::result::Result<Gpu, String> {
+fn plan_gpu(platform: Platform, mode: GpuMode, host: &GpuHost) -> std::result::Result<Gpu, String> {
+    let os = platform.os;
+    if mode == GpuMode::Plain {
+        if !host.plain_device {
+            return Err(format!(
+                "none (this QEMU has no {})",
+                plain_gpu_device(platform.arch)
+            ));
+        }
+        return Ok(Gpu {
+            render_node: None,
+            vulkan: false,
+        });
+    }
     if os != Os::Linux {
         return Err(format!(
             "none (QEMU cannot give a Linux guest an accelerated GPU on {})",
@@ -265,7 +306,7 @@ fn plan_gpu(os: Os, mode: GpuMode, host: &GpuHost) -> std::result::Result<Gpu, S
         && host.venus_option
         && host.kernel.is_some_and(|k| k >= VENUS_MIN_KERNEL);
     Ok(Gpu {
-        render_node: node.clone(),
+        render_node: Some(node.clone()),
         vulkan,
     })
 }
@@ -421,15 +462,28 @@ impl Qemu {
     }
 
     /// How to give the guest a host-accelerated GPU, or why it gets none.
-    /// `VMMBOX_GPU=none` turns it off; `VMMBOX_GPU=opengl` leaves out Vulkan.
-    pub fn gpu(&self, os: Os) -> std::result::Result<Gpu, String> {
-        let mode = gpu_mode(std::env::var("VMMBOX_GPU").ok().as_deref());
+    /// `VMMBOX_GPU=none` turns it off; `VMMBOX_GPU=opengl` leaves out Vulkan;
+    /// `VMMBOX_GPU=2d` is a plain display instead.
+    pub fn gpu(&self, platform: Platform) -> std::result::Result<Gpu, String> {
+        let value = std::env::var_os("VMMBOX_GPU").map(|v| v.to_string_lossy().into_owned());
+        let mode = gpu_mode(value.as_deref());
+        if let Some(warning) = gpu_mode_warning(value.as_deref()) {
+            eprintln!("{warning}");
+        }
+        if mode == GpuMode::Plain {
+            let host = GpuHost {
+                plain_device: self.has_device(plain_gpu_device(platform.arch)),
+                ..GpuHost::default()
+            };
+            return plan_gpu(platform, mode, &host);
+        }
         // Don't ask QEMU anything on hosts that can never have one.
-        if os != Os::Linux || mode == GpuMode::Off {
-            return plan_gpu(os, mode, &GpuHost::default());
+        if platform.os != Os::Linux || mode == GpuMode::Off {
+            return plan_gpu(platform, mode, &GpuHost::default());
         }
         let gl_device = self.has_device("virtio-gpu-gl-pci");
         let host = GpuHost {
+            plain_device: false,
             gl_device,
             egl_headless: self
                 .run_help(&["-display", "help"])
@@ -444,7 +498,7 @@ impl Qemu {
                 .and_then(|r| parse_kernel(&r)),
             render_nodes: usable_render_nodes(),
         };
-        plan_gpu(os, mode, &host)
+        plan_gpu(platform, mode, &host)
     }
 
     /// Pick how to give the guest sound: the host OS's native audio backend
@@ -776,12 +830,13 @@ pub fn build_args(l: &Launch) -> Result<Vec<String>> {
 
     // No default devices: everything the guest sees is listed here.
     a.flag("-nodefaults");
-    match l.gpu {
+    match l.gpu.and_then(|g| g.render_node.as_ref()) {
         // Headless, but with an EGL context on the host GPU for virglrenderer.
-        Some(gpu) => a.kv(
+        Some(node) => a.kv(
             "-display",
-            format!("egl-headless,rendernode={}", path(&gpu.render_node)),
+            format!("egl-headless,rendernode={}", path(node)),
         ),
+        // A plain GPU's screen is still there for QMP's `screendump`.
         None => a.kv("-display", "none".into()),
     }
 
@@ -797,6 +852,9 @@ pub fn build_args(l: &Launch) -> Result<Vec<String>> {
             "-drive",
             format!("if=pflash,format=raw,unit=1,file={}", path(vars)),
         );
+        // No 5 s wait for a key: EDK2 only reads the time with the menu on, and
+        // still boots by bootindex. Not for SeaBIOS, which would show a prompt.
+        a.kv("-boot", "menu=on,splash-time=0".into());
     }
 
     a.kv(
@@ -851,7 +909,15 @@ pub fn build_args(l: &Launch) -> Result<Vec<String>> {
     }
 
     if let Some(gpu) = l.gpu {
-        let mut device = String::from("virtio-gpu-gl-pci");
+        let mut device = if gpu.render_node.is_some() {
+            String::from("virtio-gpu-gl-pci")
+        } else {
+            if l.platform.arch == Arch::Aarch64 {
+                // Linux's driver refuses the pre-1.0 transport, QEMU's default here.
+                a.kv("-global", "virtio-mmio.force-legacy=false".into());
+            }
+            String::from(plain_gpu_device(l.platform.arch))
+        };
         if gpu.vulkan {
             // Host-visible memory and blob resources are what Venus needs; the
             // window is address space, not memory taken from the host.
@@ -1145,6 +1211,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn uefi_does_not_wait_in_its_boot_menu() {
+        let ep = Endpoint::Unix("/tmp/s.sock".into());
+        for os in [Os::Mac, Os::Linux, Os::Windows] {
+            let platform = Platform {
+                os,
+                arch: Arch::Aarch64,
+            };
+            let args = build_args(&launch(platform, &ep, None)).unwrap();
+            assert!(has_pair(&args, "-boot", "menu=on,splash-time=0"));
+            assert_eq!(args.iter().filter(|a| *a == "-boot").count(), 1);
+            // The disk still comes first.
+            assert!(has_pair(
+                &args,
+                "-device",
+                "virtio-blk-pci,drive=disk0,bootindex=0"
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn x86_args_use_accel_and_no_firmware_args_needed() {
         let ep = Endpoint::Unix("/tmp/s.sock".into());
         let platform = Platform {
@@ -1157,6 +1244,8 @@ mod tests {
         assert!(has_pair(&args, "-machine", "q35"));
         assert!(has_pair(&args, "-accel", "kvm"));
         assert!(!args.iter().any(|a| a.contains("pflash")));
+        // SeaBIOS does not wait, and would show a prompt with the menu on.
+        assert!(!args.iter().any(|a| a == "-boot"));
     }
 
     #[cfg(unix)]
@@ -1287,7 +1376,7 @@ mod tests {
             arch: Arch::X86_64,
         };
         let gpu = Gpu {
-            render_node: "/dev/dri/renderD128".into(),
+            render_node: Some("/dev/dri/renderD128".into()),
             vulkan: true,
         };
         let mut l = launch(platform, &ep, None);
@@ -1316,7 +1405,7 @@ mod tests {
             arch: Arch::X86_64,
         };
         let gpu = Gpu {
-            render_node: "/dev/dri/renderD129".into(),
+            render_node: Some("/dev/dri/renderD129".into()),
             vulkan: false,
         };
         let mut l = launch(platform, &ep, None);
@@ -1324,6 +1413,33 @@ mod tests {
         let args = build_args(&l).unwrap();
         assert!(has_pair(&args, "-device", "virtio-gpu-gl-pci"));
         assert!(!args.iter().any(|a| a.contains("venus")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_gpu_args_follow_the_architecture() {
+        let ep = Endpoint::Unix("/tmp/s.sock".into());
+        let gpu = Gpu {
+            render_node: None,
+            vulkan: false,
+        };
+        for (os, arch, device) in [
+            (Os::Mac, Arch::Aarch64, "virtio-gpu-device"),
+            (Os::Linux, Arch::Aarch64, "virtio-gpu-device"),
+            (Os::Linux, Arch::X86_64, "virtio-gpu-pci"),
+            (Os::Windows, Arch::X86_64, "virtio-gpu-pci"),
+        ] {
+            let mut l = launch(Platform { os, arch }, &ep, None);
+            l.gpu = Some(&gpu);
+            let args = build_args(&l).unwrap();
+            assert!(has_pair(&args, "-display", "none"));
+            assert!(has_pair(&args, "-device", device));
+            assert_eq!(
+                has_pair(&args, "-global", "virtio-mmio.force-legacy=false"),
+                arch == Arch::Aarch64
+            );
+            assert_eq!(args.iter().filter(|a| *a == "-display").count(), 1);
+        }
     }
 
     #[cfg(unix)]
@@ -1476,8 +1592,16 @@ mod tests {
 mod gpu_tests {
     use super::*;
 
+    fn on(os: Os) -> Platform {
+        Platform {
+            os,
+            arch: Arch::X86_64,
+        }
+    }
+
     fn capable() -> GpuHost {
         GpuHost {
+            plain_device: true,
             gl_device: true,
             egl_headless: true,
             venus_option: true,
@@ -1488,8 +1612,11 @@ mod gpu_tests {
 
     #[test]
     fn a_capable_linux_host_gets_vulkan_on_its_first_render_node() {
-        let gpu = plan_gpu(Os::Linux, GpuMode::Auto, &capable()).unwrap();
-        assert_eq!(gpu.render_node, Path::new("/dev/dri/renderD128"));
+        let gpu = plan_gpu(on(Os::Linux), GpuMode::Auto, &capable()).unwrap();
+        assert_eq!(
+            gpu.render_node.as_deref(),
+            Some(Path::new("/dev/dri/renderD128"))
+        );
         assert!(gpu.vulkan);
         assert_eq!(gpu.describe(), "Vulkan and OpenGL via /dev/dri/renderD128");
     }
@@ -1497,7 +1624,7 @@ mod gpu_tests {
     #[test]
     fn macos_and_windows_never_get_one() {
         for os in [Os::Mac, Os::Windows] {
-            let why = plan_gpu(os, GpuMode::Auto, &capable()).unwrap_err();
+            let why = plan_gpu(on(os), GpuMode::Auto, &capable()).unwrap_err();
             assert!(why.contains(os.name()), "{why}");
         }
     }
@@ -1509,7 +1636,7 @@ mod gpu_tests {
             ..capable()
         };
         assert!(
-            !plan_gpu(Os::Linux, GpuMode::Auto, &old_kernel)
+            !plan_gpu(on(Os::Linux), GpuMode::Auto, &old_kernel)
                 .unwrap()
                 .vulkan
         );
@@ -1518,7 +1645,7 @@ mod gpu_tests {
             ..capable()
         };
         assert!(
-            !plan_gpu(Os::Linux, GpuMode::Auto, &unknown_kernel)
+            !plan_gpu(on(Os::Linux), GpuMode::Auto, &unknown_kernel)
                 .unwrap()
                 .vulkan
         );
@@ -1526,7 +1653,7 @@ mod gpu_tests {
             venus_option: false,
             ..capable()
         };
-        let gpu = plan_gpu(Os::Linux, GpuMode::Auto, &no_venus).unwrap();
+        let gpu = plan_gpu(on(Os::Linux), GpuMode::Auto, &no_venus).unwrap();
         assert!(!gpu.vulkan);
         assert_eq!(gpu.describe(), "OpenGL via /dev/dri/renderD128");
         // Exactly 6.13 is new enough; a newer major is too.
@@ -1536,7 +1663,7 @@ mod gpu_tests {
                 ..capable()
             };
             assert!(
-                plan_gpu(Os::Linux, GpuMode::Auto, &h).unwrap().vulkan,
+                plan_gpu(on(Os::Linux), GpuMode::Auto, &h).unwrap().vulkan,
                 "{k:?}"
             );
         }
@@ -1569,7 +1696,7 @@ mod gpu_tests {
                 "render",
             ),
         ] {
-            let why = plan_gpu(Os::Linux, GpuMode::Auto, &host).unwrap_err();
+            let why = plan_gpu(on(Os::Linux), GpuMode::Auto, &host).unwrap_err();
             assert!(why.starts_with("none"), "{why}");
             assert!(why.contains(needle), "{why}");
         }
@@ -1582,10 +1709,52 @@ mod gpu_tests {
         assert_eq!(gpu_mode(Some("none")), GpuMode::Off);
         assert_eq!(gpu_mode(Some("opengl")), GpuMode::OpenGl);
 
-        let why = plan_gpu(Os::Linux, GpuMode::Off, &capable()).unwrap_err();
+        let why = plan_gpu(on(Os::Linux), GpuMode::Off, &capable()).unwrap_err();
         assert!(why.contains("VMMBOX_GPU"), "{why}");
-        let gpu = plan_gpu(Os::Linux, GpuMode::OpenGl, &capable()).unwrap();
+        let gpu = plan_gpu(on(Os::Linux), GpuMode::OpenGl, &capable()).unwrap();
         assert!(!gpu.vulkan);
+    }
+
+    #[test]
+    fn an_unknown_gpu_value_is_warned_about() {
+        for known in [None, Some(""), Some("none"), Some("opengl"), Some("2d")] {
+            assert_eq!(gpu_mode_warning(known), None, "{known:?}");
+        }
+        for unknown in ["2D", "vulkan", " none"] {
+            assert_eq!(gpu_mode(Some(unknown)), GpuMode::Auto);
+            let warning = gpu_mode_warning(Some(unknown)).unwrap();
+            assert!(warning.contains(&format!("'{unknown}'")), "{warning}");
+            assert!(warning.contains("none, opengl, 2d"), "{warning}");
+        }
+    }
+
+    #[test]
+    fn a_plain_display_is_asked_for_and_works_on_every_host() {
+        assert_eq!(gpu_mode(Some("2d")), GpuMode::Plain);
+        let only_plain = GpuHost {
+            plain_device: true,
+            ..GpuHost::default()
+        };
+        for os in [Os::Mac, Os::Linux, Os::Windows] {
+            // Never accelerated, even where the host could.
+            for host in [&only_plain, &capable()] {
+                let gpu = plan_gpu(on(os), GpuMode::Plain, host).unwrap();
+                assert_eq!(gpu.render_node, None);
+                assert!(!gpu.vulkan);
+                assert_eq!(gpu.describe(), "2D display, not accelerated");
+            }
+            let why = plan_gpu(on(os), GpuMode::Plain, &GpuHost::default()).unwrap_err();
+            assert!(why.starts_with("none"), "{why}");
+            assert!(why.contains("virtio-gpu-pci"), "{why}");
+            let arm = Platform {
+                os,
+                arch: Arch::Aarch64,
+            };
+            let why = plan_gpu(arm, GpuMode::Plain, &GpuHost::default()).unwrap_err();
+            assert!(why.contains("virtio-gpu-device"), "{why}");
+            // Not without being asked for.
+            assert!(plan_gpu(on(os), GpuMode::Auto, &only_plain).is_err());
+        }
     }
 
     #[test]
