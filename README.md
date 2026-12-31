@@ -103,6 +103,11 @@ vmmbox stop android                    # also: ls, images, rm, rmi
 - **Network.** The guest has QEMU's user-mode (slirp) network on `eth0` and Android's own connectivity service manages it: `dumpsys connectivity` shows an active default network (Ethernet, validated against Google's connectivity check when the host has internet), and apps get outbound IPv4 TCP and UDP to the internet, DNS from QEMU's resolver at `10.0.2.3`, and the host at `10.0.2.2` (a server listening on the host's loopback is `10.0.2.2:<port>` in the guest). Nothing reaches the guest from outside except the one adb forward on `127.0.0.1`. There is no IPv6 to the internet, no Wi-Fi (`wlan0` has no carrier: Google's emulator provides the access point on the host, upstream QEMU does not) and no cellular (no modem simulator). Android still stops an app that is not running, or is cached, from using the network (its background firewall); that is Android's policy, not a missing network.
 - **What vmmbox does to the running guest.** The image is built for Google's emulator, which supplies goldfish pipes and a network behind Android's connectivity service. Upstream QEMU has neither, so after each boot vmmbox types a few commands into the guest's own shell (virtio-console `hvc0`). For the network: the image ships the Ethernet service switched off (no `android.hardware.ethernet` feature) and, for the emulator, an overlay that makes `eth0` a *restricted* network that no app may use, so vmmbox bind-mounts over the vendor's feature file a copy with that feature added and over the overlay an empty file, before the framework starts; Android then runs DHCP on `eth0` against QEMU and makes it the default network. It also gives `eth0` the user-mode network's address plus a routing rule so that adb answers while the framework starts. For sensors: it bind-mounts an empty `hals.conf` over the sensors HAL's, so the framework does not wait for ever for a sensors service (the guest then has no sensors). Nothing on the image is changed.
 
+## Display
+
+On Linux the guest gets the host's GPU when QEMU can use it (`VMMBOX_GPU=opengl` leaves out Vulkan, `VMMBOX_GPU=none` turns it off).
+`VMMBOX_GPU=2d` gives it a plain, unaccelerated display instead, on every host, for desktop images that need a screen; no window opens, but on macOS and Linux QMP's `screendump` on `<name>.sock`, beside the serial console's socket, takes a picture of it (PPM).
+
 ## Serial console
 
 On macOS and Linux the guest's serial console is also a Unix socket, `<name>.tty` in `$XDG_RUNTIME_DIR/vmmbox`
@@ -112,13 +117,16 @@ What the guest prints is still logged to the VM's `console.log`.
 
 ## Power off
 
-`vmmbox stop` ends within 30 seconds on every platform:
+`vmmbox stop` ends within 30 seconds on every platform, unless the guest is still shutting down:
 
 1. The guest is asked to power off (ACPI power button through QEMU's monitor, or over SSH on Windows) and gets 15 seconds.
-2. Otherwise QEMU is stopped by force: monitor `quit`, SIGTERM (3 s), SIGKILL (TerminateProcess on Windows). The virtio-fs server, sockets and the pid in `vm.json` are cleaned up.
-3. It says so: `VM did not power off in 15 s, stopped it forcibly` on stderr. Unflushed guest disk writes are lost, and so are shared-home writes the guest had not yet flushed, but files already written to the shared home stay.
+2. A guest that is still shutting down then, which vmmbox tells by its sshd no longer answering and no kernel panic at the end of `console.log`, gets up to 7 minutes in all: a staged bootc or ostree update is only written at the end of the shutdown. `stop` says that it is waiting.
+3. Otherwise QEMU is stopped by force: monitor `quit`, SIGTERM (3 s), SIGKILL (TerminateProcess on Windows). The virtio-fs server, sockets and the pid in `vm.json` are cleaned up.
+4. It says so: `VM did not power off in 15 s, stopped it forcibly` on stderr. Unflushed guest disk writes are lost, and so are shared-home writes the guest had not yet flushed, but files already written to the shared home stay.
 
 For `android` the guest is asked over adb (`reboot -p`), and `stop` returns only once the QEMU process has gone, which can take a while more as the kernel releases the guest's memory. After 120 seconds `stop` warns on stderr that QEMU is still releasing it, cleans up and succeeds.
+
+`vmmbox stop --force` skips steps 1 and 2, also while another `stop` is waiting. `android` skips step 2, and so does `vmmbox rm -f`: if another `stop` is waiting, it gives that one 15 seconds, then stops QEMU by force. Neither `stop --force` nor `rm -f` touches a VM that was started again in the meantime.
 
 A second `vmmbox stop` of the same VM waits for the first. The limits are at the top of `src/stop.rs`.
 

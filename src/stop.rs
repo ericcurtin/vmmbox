@@ -1,10 +1,10 @@
 //! Powering a VM off within a hard time budget.
 //!
 //! Ask the guest to power off (QMP, or SSH where there is none) and wait
-//! `GRACEFUL_WAIT`; then QMP `quit`, SIGTERM and SIGKILL (TerminateProcess on
-//! Windows), each with a short wait; then remove the virtio-fs server, the
-//! sockets and the pid in `vm.json`. A per-VM lock makes concurrent stops of
-//! one VM take turns.
+//! `GRACEFUL_WAIT`, or up to `SHUTDOWN_WAIT` if it is shutting down; then QMP
+//! `quit`, SIGTERM and SIGKILL (TerminateProcess on Windows), each with a short
+//! wait; then remove the virtio-fs server, the sockets and the pid in
+//! `vm.json`. A per-VM lock makes concurrent stops of one VM take turns.
 
 use crate::fsd;
 use crate::paths::Paths;
@@ -17,10 +17,16 @@ use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// A stop must be over by then, on every platform.
+/// A stop must be over by then, on every platform, unless the guest is still
+/// shutting down.
 pub const STOP_BUDGET: Duration = Duration::from_secs(30);
 /// How long the guest gets to power itself off before QEMU is stopped by force.
 pub const GRACEFUL_WAIT: Duration = Duration::from_secs(15);
+/// The same for a guest that is shutting down: 2 min for its services and
+/// sessions, then the 5 min ostree allows itself to write a staged update.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(7 * 60);
+/// How often a guest that is shutting down is checked for having changed its mind.
+const SHUTDOWN_CHECK: Duration = Duration::from_secs(5);
 /// After QMP `quit`, before SIGTERM.
 pub const QUIT_WAIT: Duration = Duration::from_secs(3);
 /// After SIGTERM, before SIGKILL.
@@ -32,7 +38,7 @@ pub const HELPER_WAIT: Duration = Duration::from_secs(1);
 /// For an Android guest, after QEMU is gone: how long its last threads get to finish.
 pub const EXIT_WAIT: Duration = Duration::from_secs(120);
 /// How long a stop waits for another stop of the same VM.
-pub const LOCK_WAIT: Duration = Duration::from_secs(35);
+pub const LOCK_WAIT: Duration = Duration::from_secs(SHUTDOWN_WAIT.as_secs() + 35);
 const POLL: Duration = Duration::from_millis(100);
 
 /// The limits for one stop; tests use short ones.
@@ -40,6 +46,8 @@ const POLL: Duration = Duration::from_millis(100);
 pub struct Timing {
     pub budget: Duration,
     pub graceful_wait: Duration,
+    pub shutdown_wait: Duration,
+    pub shutdown_check: Duration,
     pub quit_wait: Duration,
     pub term_wait: Duration,
     pub kill_wait: Duration,
@@ -52,6 +60,8 @@ impl Timing {
     pub const STANDARD: Timing = Timing {
         budget: STOP_BUDGET,
         graceful_wait: GRACEFUL_WAIT,
+        shutdown_wait: SHUTDOWN_WAIT,
+        shutdown_check: SHUTDOWN_CHECK,
         quit_wait: QUIT_WAIT,
         term_wait: TERM_WAIT,
         kill_wait: KILL_WAIT,
@@ -60,7 +70,8 @@ impl Timing {
         poll: POLL,
     };
 
-    /// The longest the steps can take when each runs to its limit.
+    /// The longest the steps can take when each runs to its limit and the guest
+    /// is not shutting down.
     pub fn worst_case(&self) -> Duration {
         self.graceful_wait + self.quit_wait + self.term_wait + self.kill_wait + self.helper_wait * 2
     }
@@ -78,11 +89,28 @@ pub struct Stopped {
 }
 
 /// What `vmmbox stop` says when the guest did not power off in time.
-pub fn forced_message(graceful_wait: Duration) -> String {
+pub fn forced_message(waited: Duration) -> String {
     format!(
         "VM did not power off in {} s, stopped it forcibly",
-        graceful_wait.as_secs()
+        waited.as_secs()
     )
+}
+
+/// What it says when the guest needs longer than usual.
+fn waiting_message(name: &str, limit: Duration) -> String {
+    format!(
+        "{name} is still shutting down; waiting up to {} s for it. `vmmbox stop --force {name}` \
+         stops it now, but can lose data or a staged update",
+        limit.as_secs()
+    )
+}
+
+/// How a stop talks to the guest.
+pub struct Guest<'a> {
+    /// Asks it to power off, given the time it has.
+    pub request: &'a dyn Fn(&Vm, Duration) -> Result<()>,
+    /// Whether it seems to be shutting down, so that it gets `SHUTDOWN_WAIT`.
+    pub shutting_down: &'a dyn Fn(&Vm) -> bool,
 }
 
 /// An exclusive lock on one VM's stop, released on drop or when the process dies.
@@ -154,28 +182,44 @@ fn within(want: Duration, deadline: Instant) -> Instant {
     (Instant::now() + want).min(deadline)
 }
 
-/// Ask the guest to power off (`request`, given the time it has), wait for QEMU
-/// to go, and end it by force if it does not. A failed request is reported but
-/// the wait still happens: the guest may be powering off already. Returns
-/// whether it was forced.
+/// Ask the guest to power off, wait for QEMU to go, and end it by force if it
+/// does not. A failed request is reported but the wait still happens: the guest
+/// may be powering off already. Returns how long it had if it was forced.
 fn power_off(
     vm: &Vm,
     pid: u32,
     endpoint: &Endpoint,
-    request: &dyn Fn(&Vm, Duration) -> Result<()>,
+    guest: &Guest,
     t: &Timing,
-) -> Result<bool> {
+) -> Result<Option<Duration>> {
     let started = Instant::now();
-    let deadline = started + t.budget;
-    let graceful_end = started + t.graceful_wait;
-
-    if let Err(e) = request(vm, t.graceful_wait) {
+    if let Err(e) = (guest.request)(vm, t.graceful_wait) {
         eprintln!("warning: could not ask the guest to shut down: {e:#}");
     }
-    if wait_gone(pid, graceful_end, t.poll) {
-        return Ok(false);
+    if wait_gone(pid, started + t.graceful_wait, t.poll) {
+        return Ok(None);
     }
+    // Checked again and again: a guest that was still booting may have missed
+    // the request, and one that restarts is not going to power off.
+    let shutdown_end = started + t.shutdown_wait;
+    let mut told = false;
+    while Instant::now() < shutdown_end && (guest.shutting_down)(vm) {
+        if !told && proc::is_qemu(pid) {
+            eprintln!("{}", waiting_message(&vm.state.name, t.shutdown_wait));
+            told = true;
+        }
+        if wait_gone(pid, within(t.shutdown_check, shutdown_end), t.poll) {
+            return Ok(None);
+        }
+    }
+    let waited = started.elapsed();
+    end_qemu(pid, endpoint, t)?;
+    Ok(Some(waited))
+}
 
+/// End QEMU by force, whatever the guest is doing.
+fn end_qemu(pid: u32, endpoint: &Endpoint, t: &Timing) -> Result<()> {
+    let deadline = Instant::now() + t.budget.saturating_sub(t.graceful_wait);
     if endpoint.available() {
         let until = within(t.quit_wait, deadline);
         // No answer means nothing to wait for.
@@ -183,17 +227,17 @@ fn power_off(
             .execute("quit", until.saturating_duration_since(Instant::now()))
             .is_ok();
         if asked && wait_gone(pid, until, t.poll) {
-            return Ok(true);
+            return Ok(());
         }
     }
     proc::terminate_qemu(pid);
     if wait_gone(pid, within(t.term_wait, deadline), t.poll) {
-        return Ok(true);
+        return Ok(());
     }
     // Always sent, whatever is left of the budget.
     proc::kill_qemu(pid);
     if wait_gone(pid, Instant::now() + t.kill_wait, t.poll) {
-        return Ok(true);
+        return Ok(());
     }
     bail!(
         "could not stop QEMU (pid {pid}): it is still running after SIGKILL, which usually means it \
@@ -251,27 +295,108 @@ pub fn clear_leftovers(paths: &Paths, vm: &mut Vm) -> Result<()> {
     if vm.is_running() || !has_leftovers(vm) {
         return Ok(());
     }
+    // Not while a forced stop is still tidying up: the boot reuses the sockets.
+    let _lock = StopLock::acquire(&vm.dir, &vm.state.name, LOCK_WAIT, POLL)?;
     let endpoint = Endpoint::for_vm(paths, &vm.state.name)?;
     clean_up(paths, vm, &endpoint, &Timing::STANDARD)
 }
 
-/// Stop the VM within `t.budget` once it holds the stop lock; `request` asks the
-/// guest to power off. A VM that is not running is only tidied, and a stop of
-/// the same VM already under way is waited for, not repeated.
+/// Android's QEMU can take a while to release a 4 GiB guest after it has "exited":
+/// the process is a zombie while its other threads still run. Past the wait the
+/// stop still succeeds; the memory is freed in the background.
+fn wait_released(vm: &Vm, pid: u32, t: &Timing) {
+    if vm.state.distro == crate::android::NAME
+        && !wait_until(Instant::now() + EXIT_WAIT, t.poll, || !proc::exiting(pid))
+    {
+        eprintln!("warning: QEMU (pid {pid}) is still releasing the guest's memory");
+    }
+}
+
+/// Read the record again, under the stop lock: a stop and a restart may have run
+/// since the caller loaded it.
+fn reload(paths: &Paths, vm: &mut Vm) -> Result<()> {
+    if let Some(fresh) = vm::load(paths, &vm.state.name)? {
+        vm.state = fresh.state;
+    }
+    Ok(())
+}
+
+/// Stop the VM without asking the guest. QEMU is ended before the stop lock is
+/// taken: a stop that is waiting for the guest holds it, and is then done too.
+/// A VM started since is left alone, and `vm` is then that one.
+pub fn force_stop(paths: &Paths, vm: &mut Vm, endpoint: &Endpoint, t: &Timing) -> Result<Stopped> {
+    let started = Instant::now();
+    let ended = vm.running_pid();
+    if let Some(pid) = ended {
+        eprintln!("Stopping {} by force...", vm.state.name);
+        end_qemu(pid, endpoint, t)?;
+        wait_released(vm, pid, t);
+    }
+    let (_lock, joined) = StopLock::acquire(&vm.dir, &vm.state.name, t.lock_wait, t.poll)?;
+    reload(paths, vm)?;
+    // The one that was ended is gone, so one that runs is a new one.
+    if !vm.is_running() && has_leftovers(vm) {
+        clean_up(paths, vm, endpoint, t)?;
+    }
+    Ok(Stopped {
+        stopped: ended.is_some() || joined,
+        forced: ended.is_some(),
+        elapsed: started.elapsed(),
+    })
+}
+
+/// Stop a VM that is about to be deleted. Another stop that is waiting for the
+/// guest gets `graceful_wait` to finish, then QEMU is ended. As in `force_stop`,
+/// a VM started since is left alone.
+pub fn stop_for_removal(
+    paths: &Paths,
+    vm: &mut Vm,
+    endpoint: &Endpoint,
+    guest: &Guest,
+    t: &Timing,
+) -> Result<Stopped> {
+    let pid = vm.state.pid;
+    let lock = StopLock::acquire(&vm.dir, &vm.state.name, t.graceful_wait, t.poll);
+    let Ok((_lock, joined)) = lock else {
+        return force_stop(paths, vm, endpoint, t);
+    };
+    reload(paths, vm)?;
+    if vm.is_running() && vm.state.pid != pid {
+        return Ok(Stopped {
+            stopped: joined,
+            forced: false,
+            elapsed: Duration::ZERO,
+        });
+    }
+    stop_locked(paths, vm, endpoint, guest, t, joined)
+}
+
+/// Stop the VM within `t.budget` once it holds the stop lock, or later if the
+/// guest is still shutting down. A VM that is not running is only tidied, and a
+/// stop of the same VM already under way is waited for, not repeated.
 pub fn stop_vm(
     paths: &Paths,
     vm: &mut Vm,
     endpoint: &Endpoint,
-    request: &dyn Fn(&Vm, Duration) -> Result<()>,
+    guest: &Guest,
     t: &Timing,
 ) -> Result<Stopped> {
+    let (_lock, joined) = StopLock::acquire(&vm.dir, &vm.state.name, t.lock_wait, t.poll)?;
+    reload(paths, vm)?;
+    stop_locked(paths, vm, endpoint, guest, t, joined)
+}
+
+/// The stop itself, with the lock held and the record fresh; `joined` says
+/// whether another stop was waited for.
+fn stop_locked(
+    paths: &Paths,
+    vm: &mut Vm,
+    endpoint: &Endpoint,
+    guest: &Guest,
+    t: &Timing,
+    joined: bool,
+) -> Result<Stopped> {
     debug_assert!(t.worst_case() < t.budget);
-    let name = vm.state.name.clone();
-    let (_lock, joined) = StopLock::acquire(&vm.dir, &name, t.lock_wait, t.poll)?;
-    // A stop and a restart may have run since the caller loaded the record.
-    if let Some(fresh) = vm::load(paths, &name)? {
-        vm.state = fresh.state;
-    }
     let started = Instant::now();
 
     let Some(pid) = vm.running_pid() else {
@@ -285,23 +410,16 @@ pub fn stop_vm(
         });
     };
 
-    eprintln!("Stopping {name}...");
-    let forced = power_off(vm, pid, endpoint, request, t)?;
-    // Android's QEMU can take a while to release a 4 GiB guest after it has "exited":
-    // the process is a zombie while its other threads still run. Past the wait the
-    // stop still succeeds; the memory is freed in the background.
-    if vm.state.distro == crate::android::NAME
-        && !wait_until(Instant::now() + EXIT_WAIT, t.poll, || !proc::exiting(pid))
-    {
-        eprintln!("warning: QEMU (pid {pid}) is still releasing the guest's memory");
-    }
+    eprintln!("Stopping {}...", vm.state.name);
+    let forced_after = power_off(vm, pid, endpoint, guest, t)?;
+    wait_released(vm, pid, t);
     clean_up(paths, vm, endpoint, t)?;
-    if forced {
-        eprintln!("{}", forced_message(t.graceful_wait));
+    if let Some(waited) = forced_after {
+        eprintln!("{}", forced_message(waited));
     }
     Ok(Stopped {
         stopped: true,
-        forced,
+        forced: forced_after.is_some(),
         elapsed: started.elapsed(),
     })
 }
@@ -321,11 +439,13 @@ mod tests {
         Timing {
             budget: Duration::from_secs(8),
             graceful_wait: Duration::from_millis(1500),
+            shutdown_wait: Duration::from_secs(4),
+            shutdown_check: Duration::from_millis(100),
             quit_wait: Duration::from_millis(500),
             term_wait: Duration::from_millis(500),
             kill_wait: Duration::from_secs(2),
             helper_wait: Duration::from_millis(500),
-            lock_wait: Duration::from_secs(8),
+            lock_wait: Duration::from_secs(12),
             poll: Duration::from_millis(20),
         }
     }
@@ -334,6 +454,7 @@ mod tests {
     fn patient() -> Timing {
         Timing {
             graceful_wait: Duration::from_secs(10),
+            shutdown_wait: Duration::from_secs(20),
             budget: Duration::from_secs(30),
             ..quick()
         }
@@ -415,9 +536,17 @@ mod tests {
         }
     }
 
+    /// A guest that takes `request` and is not shutting down.
+    fn up(request: &dyn Fn(&Vm, Duration) -> Result<()>) -> Guest<'_> {
+        Guest {
+            request,
+            shutting_down: &|_| false,
+        }
+    }
+
     /// `stop_vm` with no guest request.
     fn stop(s: &Scratch, vm: &mut Vm, endpoint: &Endpoint, t: &Timing) -> Stopped {
-        stop_vm(&s.paths, vm, endpoint, &no_request, t).unwrap()
+        stop_vm(&s.paths, vm, endpoint, &up(&no_request), t).unwrap()
     }
 
     /// A control channel that records each command and, for the ones that make
@@ -478,9 +607,10 @@ mod tests {
             t.worst_case()
         );
         assert!(t.term_wait >= Duration::from_secs(3));
-        // A second stop waits for the first rather than starting its own, but
-        // not for minutes.
-        assert!(t.lock_wait > t.budget && t.lock_wait < Duration::from_secs(60));
+        // ostree's own limit for a staged update, and the services before it.
+        assert!(t.shutdown_wait >= Duration::from_secs(300 + 90));
+        // A second stop waits for the first rather than starting its own.
+        assert!(t.lock_wait > t.shutdown_wait + t.budget);
         assert!(quick().worst_case() < quick().budget);
     }
 
@@ -506,7 +636,7 @@ mod tests {
             &s.paths,
             &mut vm,
             &Endpoint::Unavailable,
-            &request,
+            &up(&request),
             &patient(),
         )
         .unwrap();
@@ -517,6 +647,166 @@ mod tests {
         assert_eq!(vm.state.pid, None);
         // And the record on disk says so too.
         assert_eq!(vm::load(&s.paths, "g").unwrap().unwrap().state.pid, None);
+    }
+
+    #[test]
+    fn the_waiting_message_says_how_long_and_how_to_stop_now() {
+        let said = waiting_message("fedora", SHUTDOWN_WAIT);
+        assert!(said.contains("up to 420 s"), "{said}");
+        assert!(said.contains("`vmmbox stop --force fedora`"), "{said}");
+    }
+
+    #[test]
+    fn a_guest_that_is_shutting_down_gets_longer() {
+        let s = scratch("staged");
+        let mut qemu = run_script(&s, "qemu-fake", EXITS_ON_POWEROFF);
+        let mut vm = vm_with(&s, "st", Some(qemu.id()), None);
+        let looks = AtomicUsize::new(0);
+        let guest = Guest {
+            request: &no_request,
+            // Done some time after the graceful wait.
+            shutting_down: &|_| {
+                if looks.fetch_add(1, Ordering::SeqCst) == 3 {
+                    touch(&s, "poweroff");
+                }
+                true
+            },
+        };
+        let t = Timing {
+            shutdown_wait: Duration::from_secs(60),
+            ..quick()
+        };
+        let out = stop_vm(&s.paths, &mut vm, &Endpoint::Unavailable, &guest, &t).unwrap();
+        assert!(out.stopped && !out.forced, "{out:?}");
+        assert!(out.elapsed >= t.graceful_wait, "{:?}", out.elapsed);
+        assert!(qemu.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_shutdown_that_never_ends_is_stopped_by_force() {
+        let s = scratch("endless");
+        let mut qemu = run_script(&s, "qemu-fake", NEVER_POWERS_OFF);
+        let mut vm = vm_with(&s, "en", Some(qemu.id()), None);
+        let guest = Guest {
+            request: &no_request,
+            shutting_down: &|_| true,
+        };
+        let t = quick();
+        let out = stop_vm(&s.paths, &mut vm, &Endpoint::Unavailable, &guest, &t).unwrap();
+        assert!(out.forced, "{out:?}");
+        assert!(out.elapsed >= t.shutdown_wait, "{:?}", out.elapsed);
+        assert_eq!(qemu.wait().unwrap().signal(), Some(15));
+    }
+
+    #[test]
+    fn a_guest_that_comes_back_up_gets_no_more_time() {
+        let s = scratch("back");
+        let mut qemu = run_script(&s, "qemu-fake", NEVER_POWERS_OFF);
+        let mut vm = vm_with(&s, "bk", Some(qemu.id()), None);
+        let looks = AtomicUsize::new(0);
+        let guest = Guest {
+            request: &no_request,
+            shutting_down: &|_| looks.fetch_add(1, Ordering::SeqCst) < 2,
+        };
+        let t = Timing {
+            shutdown_wait: Duration::from_secs(60),
+            ..quick()
+        };
+        let out = stop_vm(&s.paths, &mut vm, &Endpoint::Unavailable, &guest, &t).unwrap();
+        assert!(out.forced, "{out:?}");
+        assert!(out.elapsed < t.shutdown_wait, "{:?}", out.elapsed);
+        assert_eq!(looks.load(Ordering::SeqCst), 3);
+        qemu.wait().unwrap();
+    }
+
+    #[test]
+    fn a_forced_stop_asks_nothing_and_ends_one_that_is_waiting() {
+        let s = scratch("force");
+        let mut qemu = run_script(&s, "qemu-fake", NEVER_POWERS_OFF);
+        let mut first = vm_with(&s, "f", Some(qemu.id()), None);
+        let mut second = vm::load(&s.paths, "f").unwrap().unwrap();
+        let t = patient();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let ep = Endpoint::Unavailable;
+                stop_vm(&s.paths, &mut first, &ep, &up(&no_request), &t).unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            let out = force_stop(&s.paths, &mut second, &Endpoint::Unavailable, &t).unwrap();
+            assert!(out.stopped && out.forced, "{out:?}");
+            assert!(out.elapsed < t.graceful_wait, "{:?}", out.elapsed);
+            // Reaped here: until then it is a zombie, which counts as gone.
+            assert_eq!(qemu.wait().unwrap().signal(), Some(15));
+            assert!(!waiting.join().unwrap().forced);
+        });
+        assert_eq!(vm::load(&s.paths, "f").unwrap().unwrap().state.pid, None);
+        // Nothing left to stop.
+        let out = force_stop(&s.paths, &mut second, &Endpoint::Unavailable, &t).unwrap();
+        assert!(!out.stopped && !out.forced, "{out:?}");
+    }
+
+    #[test]
+    fn a_vm_started_since_is_left_alone() {
+        let s = scratch("replaced");
+        let asked = AtomicUsize::new(0);
+        let request = asking(&asked, || {});
+        let ep = Endpoint::Unavailable;
+        let t = quick();
+        let mut old = run_script(&s, "qemu-fake", NEVER_POWERS_OFF);
+        let mut forced = vm_with(&s, "r", Some(old.id()), None);
+        let mut removed = vm::load(&s.paths, "r").unwrap().unwrap();
+        // Another stop and a restart, after both have read the record.
+        let mut new = run_script(&s, "qemu-new", NEVER_POWERS_OFF);
+        vm_with(&s, "r", Some(new.id()), None);
+
+        let out = force_stop(&s.paths, &mut forced, &ep, &t).unwrap();
+        assert!(out.stopped && out.forced, "{out:?}");
+        assert_eq!(old.wait().unwrap().signal(), Some(15));
+        let out = stop_for_removal(&s.paths, &mut removed, &ep, &up(&request), &t).unwrap();
+        assert!(!out.forced, "{out:?}");
+
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert!(proc::is_qemu(new.id()));
+        // `rm -f` tells by this that it must not delete the VM.
+        assert!(forced.is_running() && removed.is_running());
+        let on_disk = vm::load(&s.paths, "r").unwrap().unwrap().state;
+        assert_eq!(on_disk.pid, Some(new.id()));
+        new.kill().unwrap();
+        new.wait().unwrap();
+    }
+
+    #[test]
+    fn a_removal_does_not_sit_out_a_long_shutdown() {
+        let s = scratch("removal");
+        let mut qemu = run_script(&s, "qemu-fake", NEVER_POWERS_OFF);
+        let mut first = vm_with(&s, "rm", Some(qemu.id()), None);
+        let mut second = vm::load(&s.paths, "rm").unwrap().unwrap();
+        let ep = Endpoint::Unavailable;
+        let t = Timing {
+            shutdown_wait: Duration::from_secs(60),
+            lock_wait: Duration::from_secs(90),
+            ..quick()
+        };
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let guest = Guest {
+                    request: &no_request,
+                    shutting_down: &|_| true,
+                };
+                stop_vm(&s.paths, &mut first, &ep, &guest, &t).unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            let started = Instant::now();
+            let out = stop_for_removal(&s.paths, &mut second, &ep, &up(&no_request), &t).unwrap();
+            assert!(out.stopped && out.forced, "{out:?}");
+            // The guest still gets its usual time, but no more.
+            assert!(started.elapsed() >= t.graceful_wait);
+            assert!(started.elapsed() < t.shutdown_wait);
+            assert_eq!(qemu.wait().unwrap().signal(), Some(15));
+            assert!(!waiting.join().unwrap().forced);
+        });
+        assert!(!second.is_running());
+        assert_eq!(vm::load(&s.paths, "rm").unwrap().unwrap().state.pid, None);
     }
 
     #[test]
@@ -658,14 +948,28 @@ mod tests {
         let t = quick();
         let (a, b) = std::thread::scope(|scope| {
             let first_run = scope.spawn(|| {
-                stop_vm(&s.paths, &mut first, &Endpoint::Unavailable, &request, &t).unwrap()
+                stop_vm(
+                    &s.paths,
+                    &mut first,
+                    &Endpoint::Unavailable,
+                    &up(&request),
+                    &t,
+                )
+                .unwrap()
             });
             std::thread::sleep(Duration::from_millis(250));
             let second_run = scope.spawn(|| {
                 // Its own view, read before the first stop finished.
                 let mut second = vm::load(&s.paths, "c").unwrap().unwrap();
                 assert_eq!(second.state.pid, Some(pid));
-                stop_vm(&s.paths, &mut second, &Endpoint::Unavailable, &request, &t).unwrap()
+                stop_vm(
+                    &s.paths,
+                    &mut second,
+                    &Endpoint::Unavailable,
+                    &up(&request),
+                    &t,
+                )
+                .unwrap()
             });
             (first_run.join().unwrap(), second_run.join().unwrap())
         });
@@ -709,7 +1013,7 @@ mod tests {
                 &s.paths,
                 &mut vm,
                 &Endpoint::Unavailable,
-                &request,
+                &up(&request),
                 &patient(),
             )
             .unwrap();
@@ -741,7 +1045,7 @@ mod tests {
             &s.paths,
             &mut vm,
             &Endpoint::Unix(sock.clone()),
-            &request,
+            &up(&request),
             &quick(),
         )
         .unwrap();

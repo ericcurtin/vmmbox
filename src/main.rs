@@ -46,6 +46,10 @@ struct Cli {
 enum Command {
     /// Shut a VM down
     Stop {
+        /// Stop it at once, without asking the guest to shut down. Data it has
+        /// not written yet is lost
+        #[arg(short, long)]
+        force: bool,
         /// Distro name of the VM
         #[arg(value_parser = ImageRef::existing)]
         name: ImageRef,
@@ -135,7 +139,7 @@ enum Command {
 
 fn run(cli: Cli) -> anyhow::Result<i32> {
     match cli.command {
-        Command::Stop { name } => commands::stop(&name).map(|()| 0),
+        Command::Stop { force, name } => commands::stop(&name, force).map(|()| 0),
         Command::Run {
             gui,
             no_gui,
@@ -325,7 +329,14 @@ mod tests {
         let old = "agenticlinux:dropped-kde";
         assert!(matches!(parse(&["rmi", old]), Command::Rmi { .. }));
         assert!(matches!(parse(&["rm", old]), Command::Rm { .. }));
-        assert!(matches!(parse(&["stop", old]), Command::Stop { .. }));
+        assert!(matches!(
+            parse(&["stop", old]),
+            Command::Stop { force: false, .. }
+        ));
+        assert!(matches!(
+            parse(&["stop", "--force", old]),
+            Command::Stop { force: true, .. }
+        ));
         assert!(Cli::try_parse_from(["vmmbox", "pull", old]).is_err());
     }
 }

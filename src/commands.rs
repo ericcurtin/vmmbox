@@ -41,6 +41,8 @@ const WHPX_LOG_LINES: usize = 50;
 /// The longest the power-off request may take through QMP and through SSH.
 const QMP_REQUEST_LIMIT: Duration = Duration::from_secs(5);
 const SSH_REQUEST_LIMIT: Duration = Duration::from_secs(10);
+/// How long a guest's sshd gets to show that the guest is not shutting down.
+const GREETING_LIMIT: Duration = Duration::from_secs(1);
 
 /// `vmmbox setup`: install the QEMU build vmmbox ships for this machine.
 pub fn setup() -> Result<()> {
@@ -477,6 +479,18 @@ fn find_panic(text: &str) -> Option<String> {
     })
 }
 
+/// Whether the guest has crashed and stays down: a kernel panic is the last thing
+/// on its console. QEMU starts the log afresh, but a guest can restart within one
+/// QEMU, so a panic with anything after it may be an earlier boot's.
+fn ends_in_panic(console: &std::path::Path) -> bool {
+    std::fs::read(console).is_ok_and(|bytes| {
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .is_some_and(|l| find_panic(l).is_some())
+    })
+}
+
 /// The optional devices QEMU can be started without.
 #[derive(Debug, PartialEq, Eq)]
 enum OptionalDevice {
@@ -561,7 +575,7 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
     };
     timing::mark("start virtiofs");
     let mut audio = qemu.audio(platform.os);
-    let mut gpu = qemu.gpu(platform.os);
+    let mut gpu = qemu.gpu(platform);
 
     // Only x86_64 guests under WHPX have a choice of profile.
     let whpx_x86 = platform.arch == Arch::X86_64 && platform.accel() == Accel::Whpx;
@@ -625,7 +639,7 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
     let mut last_panic_check = Instant::now();
     let mut last_blind_login: Option<Instant> = None;
     let mut qmp_seen = !timing::enabled();
-    let mut port_seen = false;
+    let mut port_seen: Option<Instant> = None;
     let quick_ready: Option<i32>;
     let mut watch = ssh::BannerWatch::new(ssh_port);
     loop {
@@ -715,9 +729,9 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
         }
         // Look for sshd's banner without a process (QEMU listens from the
         // start, so a bare connection says nothing); log in once it answers.
-        let banner = port_seen || watch.ready();
-        if banner && !port_seen {
-            port_seen = true;
+        let banner = port_seen.is_some() || watch.ready();
+        if banner && port_seen.is_none() {
+            port_seen = Some(Instant::now());
             timing::mark("ssh port open");
         }
         let next = ssh::next_step(
@@ -762,8 +776,9 @@ fn boot(paths: &Paths, platform: Platform, qemu: &Qemu, vm: &mut Vm) -> Result<B
                 vm.console_log().display()
             );
         }
-        if banner {
-            std::thread::sleep(ssh::LOGIN_RETRY);
+        if let Some(since) = port_seen {
+            // An overlay VM is new enough to be seeded with the exemption.
+            std::thread::sleep(ssh::login_retry(vm.state.overlay, since.elapsed()));
         } else {
             std::thread::sleep(ssh::PORT_POLL);
         }
@@ -951,31 +966,56 @@ fn request_shutdown(vm: &Vm, endpoint: &Endpoint, limit: Duration) -> Result<()>
     Ssh::for_vm(vm)?.power_off(left.min(SSH_REQUEST_LIMIT))
 }
 
-/// Power a VM off within `stop::STOP_BUDGET` (see stop.rs).
-fn stop_vm(paths: &Paths, vm: &mut Vm) -> Result<stop::Stopped> {
+/// How `stop_vm` treats the guest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopMode {
+    /// Give a guest that is shutting down the time it needs.
+    Patient,
+    /// Its disk is about to be deleted: only the usual wait.
+    Removal,
+    /// Do not ask it at all.
+    Force,
+}
+
+/// Power a VM off (see stop.rs).
+fn stop_vm(paths: &Paths, vm: &mut Vm, mode: StopMode) -> Result<stop::Stopped> {
     let endpoint = Endpoint::for_vm(paths, &vm.state.name)?;
     // Android ignores the ACPI power button and has no SSH: its own way to power off.
     let android = vm.state.distro == android::NAME;
-    stop::stop_vm(
-        paths,
-        vm,
-        &endpoint,
-        &|vm, limit| {
+    let guest = stop::Guest {
+        request: &|vm, limit| {
             if android {
                 android::run::request_shutdown(vm, limit)
             } else {
                 request_shutdown(vm, &endpoint, limit)
             }
         },
-        &stop::Timing::STANDARD,
-    )
+        // systemd ends sshd as soon as a shutdown begins; so does a crash.
+        shutting_down: &|vm| {
+            mode == StopMode::Patient
+                && !android
+                && !ends_in_panic(&vm.console_log())
+                && !ssh::greets(vm.state.ssh_port, GREETING_LIMIT)
+        },
+    };
+    let t = &stop::Timing::STANDARD;
+    match mode {
+        StopMode::Patient => stop::stop_vm(paths, vm, &endpoint, &guest, t),
+        StopMode::Removal => stop::stop_for_removal(paths, vm, &endpoint, &guest, t),
+        StopMode::Force => stop::force_stop(paths, vm, &endpoint, t),
+    }
 }
 
-pub fn stop(r: &ImageRef) -> Result<()> {
+pub fn stop(r: &ImageRef, force: bool) -> Result<()> {
     let paths = Paths::discover()?;
     let mut vm = existing_vm(&paths, r)?;
     let name = vm.state.name.clone();
-    let out = stop_vm(&paths, &mut vm)?;
+    let mode = if force {
+        StopMode::Force
+    } else {
+        StopMode::Patient
+    };
+    let out = stop_vm(&paths, &mut vm, mode)?;
     if out.stopped {
         let forced = if out.forced { " (forced)" } else { "" };
         println!("{name} stopped in {} s{forced}", out.elapsed.as_secs());
@@ -1018,7 +1058,10 @@ fn remove_vm(paths: &Paths, r: &ImageRef, force: bool) -> Result<u64> {
                 "{name} is running; stop it first with `vmmbox stop {name}`, or use `vmmbox rm -f {name}`"
             );
         }
-        stop_vm(paths, &mut vm)?;
+        stop_vm(paths, &mut vm, StopMode::Removal)?;
+        if vm.is_running() {
+            bail!("{name} was started again in the meantime; not removed");
+        }
     }
     delete_vm_dir(paths, &vm.dir)
 }
@@ -1220,6 +1263,27 @@ mod tests {
         );
         assert_eq!(guest_panic(std::path::Path::new("/no/such/log")), None);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn only_a_panic_that_ends_the_console_means_the_guest_is_down() {
+        let path = std::env::temp_dir().join(format!("vmmbox-crash-{}", std::process::id()));
+        let ends = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            ends_in_panic(&path)
+        };
+        let panic = "[    2.7] Kernel panic - not syncing: boom\r\n[    2.7] Call Trace:\r\n";
+        let halted = format!("{panic}[    2.8] ---[ end Kernel panic - not syncing: boom ]---\r\n");
+        assert!(ends(&halted));
+        // Restarting by itself, and up again after a panic.
+        assert!(!ends(&format!(
+            "{panic}[    2.8] Rebooting in 10 seconds..\r\n"
+        )));
+        assert!(!ends(&format!("{halted}BdsDxe: starting Boot0001\r\n")));
+        assert!(!ends("[  OK  ] Stopped sshd.service\r\n"));
+        assert!(!ends(""));
+        let _ = std::fs::remove_file(&path);
+        assert!(!ends_in_panic(&path));
     }
 
     #[test]
