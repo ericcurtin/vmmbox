@@ -99,8 +99,10 @@ fetch swiftshader "$SWIFTSHADER_URL" "$SWIFTSHADER_COMMIT"
 		third_party/cppdap third_party/json third_party/libbacktrace/src third_party/glslang
 )
 # Vulkan only (host Mesa does GLES); noexecstack because glibc 2.41 refuses otherwise.
+# gfxstream maps only page-aligned device memory into the guest; the default is 256.
 cmake -S "$WORK/swiftshader" -B "$WORK/swiftshader-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
 	-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+	-DCMAKE_CXX_FLAGS=-DSWIFTSHADER_DEVICE_MEMORY_ALLOCATION_ALIGNMENT=4096 \
 	-DSWIFTSHADER_BUILD_TESTS=OFF -DSWIFTSHADER_BUILD_BENCHMARKS=OFF -DSWIFTSHADER_BUILD_PVR=OFF \
 	-DSWIFTSHADER_BUILD_WSI_XCB=OFF -DSWIFTSHADER_BUILD_WSI_WAYLAND=OFF -DSWIFTSHADER_BUILD_CPPDAP=OFF \
 	-DSWIFTSHADER_BUILD_EGL=OFF -DSWIFTSHADER_BUILD_GLESv2=OFF -DSWIFTSHADER_WARNINGS_AS_ERRORS=OFF \
